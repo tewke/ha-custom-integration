@@ -903,7 +903,7 @@ wheels = [
 
 [[package]]
 name = "ha-custom-integration"
-version = "0.3.0rc8"
+version = "0.3.0rc9"
 source = { virtual = "." }
 dependencies = [
     { name = "colorlog" },
@@ -922,7 +922,7 @@ dev = [
 requires-dist = [
     { name = "colorlog", specifier = "==6.10.1" },
     { name = "homeassistant", specifier = "==2026.5.1" },
-    { name = "pytewke", specifier = "==0.9.0rc5" },
+    { name = "pytewke", specifier = "==0.9.0rc6" },
     { name = "voluptuous", specifier = ">=0.15.2" },
 ]
 
@@ -1684,16 +1684,16 @@ sdist = { url = "https://files.pythonhosted.org/packages/08/64/a99f27d3b4347486c
 
 [[package]]
 name = "pytewke"
-version = "0.9.0rc5"
+version = "0.9.0rc6"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiocoap" },
     { name = "cbor2" },
     { name = "pydantic" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/8a/45/7d20b57d8948e207a8575d060ebc0dd8d38078473ffe5956d364997e347d/pytewke-0.9.0rc5.tar.gz", hash = "sha256:8e5963709e78140d0078d51e55ff632e463cbb57b410cd469a432f0567df122d", size = 23255914, upload-time = "2026-11-23T16:00:25.073Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/7b/f8/09813e5a2387a0797407e17b9a4037cd0fde155ce1b9f9452fdc667c7e11/pytewke-0.9.0rc6.tar.gz", hash = "sha256:2288ddcd787061aed9f0997118f6f6bc76dd0a4d26503f05a1ddce2488e3c4fd", size = 31105599, upload-time = "2026-12-11T09:33:58.496Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/bf/34/d93bb2ee03db4ac2a6efbea4d699b76124f420ca27e9ef1fc41ff27026b1/pytewke-0.9.0rc5-py3-none-any.whl", hash = "sha256:b08ddebc07f1df7898ded92859e50ca9cb05734a416660bb842fa7314d0da02a", size = 30618, upload-time = "2026-11-23T16:00:23.412Z" },
+    { url = "https://files.pythonhosted.org/packages/f2/8c/87ffd852cf8508f56a81a07ac84e37753212b3a1dd2cbb524d4f79d25775/pytewke-0.9.0rc6-py3-none-any.whl", hash = "sha256:4f4257e9823a31fceab7ec3dfc7435fb08472a8eb1ea9932a5007c8f4a639c37", size = 35850, upload-time = "2026-12-11T09:33:56.407Z" },
 ]
 
 [[package]]

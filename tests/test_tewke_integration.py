@@ -10,7 +10,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from homeassistant.components.climate import ClimateEntityFeature
 from homeassistant.components.sensor import SensorDeviceClass
-from homeassistant.const import CONF_HOST, CONF_NAME, EntityCategory
+from homeassistant.const import (
+    CONF_HOST,
+    CONF_NAME,
+    EntityCategory,
+    UnitOfTemperature,
+)
 from homeassistant.core import EVENT_STATE_CHANGED, HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers.entity import DATA_CUSTOMIZE, EntityPlatformState
@@ -974,31 +979,40 @@ class TestHeatingBridgeAndFlows(unittest.IsolatedAsyncioTestCase):
         )
 
         zones = build_heating_zones(hass, entry)
-        lounge = zones["climate.lounge"]
-        assert lounge.system_mode == "heat_cool"
-        assert lounge.actively_cooling is True
-        assert lounge.actively_heating is False
-        assert lounge.can_set_temperature is True
-        assert lounge.target_temperature == 21.0
-        assert (lounge.min_temp, lounge.max_temp) == (17.0, 29.0)
+        lounge, hall = zones["climate.lounge"], zones["climate.hall"]
+        assert (
+            lounge.system_mode,
+            lounge.actively_cooling,
+            lounge.actively_heating,
+            lounge.can_set_temperature,
+            lounge.target_temperature,
+            lounge.target_temp_low,
+            lounge.target_temp_high,
+            lounge.min_temp_gap,
+            lounge.min_temp,
+            lounge.max_temp,
+        ) == ("heat_cool", True, False, True, 21.0, 20.0, 21.5, 1.5, 16.0, 30.0)
         assert (lounge.swing_mode, lounge.swing_modes) == (
             "vertical",
             ["off", "vertical", "both"],
         )
+        assert (
+            hall.system_mode,
+            hall.actively_heating,
+            hall.can_set_temperature,
+            hall.target_temperature,
+            hall.target_temp_low,
+            hall.target_temp_high,
+        ) == ("auto", True, False, 19.5, None, None)
 
-        hall = zones["climate.hall"]
-        assert hall.system_mode == "auto"
-        assert hall.actively_heating is True
-        assert hall.can_set_temperature is False
-        assert hall.target_temperature == 19.5
-
-        # Odd-deadband target 20.5 preserves 1.5C span (19.5..21.0)
+        # Native dual-setpoint command dispatches exact bounds + swing
         await async_handle_heating_command(
             hass,
             entry,
             HeatingCommandData(
                 zone_id="climate.lounge",
-                target_temperature=20.5,
+                target_temp_low=19.5,
+                target_temp_high=22.0,
                 swing_mode="both",
             ),
         )
@@ -1008,7 +1022,7 @@ class TestHeatingBridgeAndFlows(unittest.IsolatedAsyncioTestCase):
             {
                 "entity_id": "climate.lounge",
                 "target_temp_low": 19.5,
-                "target_temp_high": 21.0,
+                "target_temp_high": 22.0,
             },
             blocking=True,
         )
@@ -1019,20 +1033,26 @@ class TestHeatingBridgeAndFlows(unittest.IsolatedAsyncioTestCase):
             blocking=True,
         )
 
-        # Split-leg Z-Wave update stays masked and preserves 1.5C span on next command
+        # Split-leg Z-Wave update keeps high masked at 22.0
         range_ac.attributes["target_temp_low"] = 19.5
         split_zones = build_heating_zones(hass, entry)
-        assert split_zones["climate.lounge"].target_temperature == 20.5
+        assert (
+            split_zones["climate.lounge"].target_temp_low,
+            split_zones["climate.lounge"].target_temp_high,
+        ) == (19.5, 22.0)
+        assert split_zones["climate.lounge"].target_temperature == 21.0
         assert split_zones["climate.lounge"].swing_mode == "both"
-        assert entry.runtime_data.zone_deadband_spans["climate.lounge"] == 1.5
 
+        # Legacy scalar-only command on range entity preserves live span (2.5C)
+        range_ac.attributes["target_temp_high"] = 22.0
+        build_heating_zones(hass, entry)
         hass.services.async_call.reset_mock()
         await async_handle_heating_command(
             hass,
             entry,
             HeatingCommandData(
                 zone_id="climate.lounge",
-                target_temperature=21.0,
+                target_temperature=21.5,
                 swing_mode="off",
             ),
         )
@@ -1042,7 +1062,7 @@ class TestHeatingBridgeAndFlows(unittest.IsolatedAsyncioTestCase):
             {
                 "entity_id": "climate.lounge",
                 "target_temp_low": 20.0,
-                "target_temp_high": 21.5,
+                "target_temp_high": 22.5,
             },
             blocking=True,
         )
@@ -1052,10 +1072,12 @@ class TestHeatingBridgeAndFlows(unittest.IsolatedAsyncioTestCase):
 
         range_ac.attributes["target_temp_low"] = 23.0
         range_ac.attributes["target_temp_high"] = 25.0
-        assert (
-            build_heating_zones(hass, entry)["climate.lounge"].target_temperature
-            == 24.0
+        settled_lounge = build_heating_zones(hass, entry)["climate.lounge"]
+        assert (settled_lounge.target_temp_low, settled_lounge.target_temp_high) == (
+            23.0,
+            25.0,
         )
+        assert settled_lounge.target_temperature == 24.0
 
         # Schedule-only auto -> heat masks can_set_temperature and clears active flame
         await async_handle_heating_command(
@@ -1140,7 +1162,8 @@ class TestHeatingBridgeAndFlows(unittest.IsolatedAsyncioTestCase):
             HeatingCommandData(
                 zone_id="climate.lounge",
                 system_mode="heat_cool",
-                target_temperature=17.5,
+                target_temp_low=16.5,
+                target_temp_high=19.0,
             ),
         )
         hass.services.async_call.assert_awaited_once_with(
@@ -1149,7 +1172,7 @@ class TestHeatingBridgeAndFlows(unittest.IsolatedAsyncioTestCase):
             {"entity_id": "climate.lounge", "hvac_mode": "heat_cool"},
             blocking=True,
         )
-        # HA enters heat_cool (stored 20..22); deferred write sets 16..19 (mid 17.5)
+        # HA enters heat_cool (20..22); deferred write quantises 16.5..19.0 -> 17..19
         hass.services.async_call.reset_mock()
         for task_coro in scheduled_tasks:
             task_coro.close()
@@ -1175,27 +1198,37 @@ class TestHeatingBridgeAndFlows(unittest.IsolatedAsyncioTestCase):
             "set_temperature",
             {
                 "entity_id": "climate.lounge",
-                "target_temp_low": 16.0,
+                "target_temp_low": 17.0,
                 "target_temp_high": 19.0,
             },
             blocking=True,
         )
-        # Multi-step 0.5 nudges on step=1.0 never ratchet deadband wider than 2.0C
-        range_ac.attributes["target_temp_low"] = 16.0
-        range_ac.attributes["target_temp_high"] = 19.0
+        # Fahrenheit instance uses 3.0F min_temp_gap and quantises onto 1.0F step
+        hass.config.units.temperature_unit = UnitOfTemperature.FAHRENHEIT
+        range_ac.attributes["min_temp"] = 60.0
+        range_ac.attributes["max_temp"] = 90.0
+        range_ac.attributes["target_temp_low"] = 68.0
+        range_ac.attributes["target_temp_high"] = 72.0
+        us_zone = build_heating_zones(hass, entry)["climate.lounge"]
+        assert us_zone.min_temp_gap == 3.0
+        assert us_zone.as_dict()["minTempGap"] == 3.0
         hass.services.async_call.reset_mock()
         await async_handle_heating_command(
             hass,
             entry,
-            HeatingCommandData(zone_id="climate.lounge", target_temperature=20.0),
+            HeatingCommandData(
+                zone_id="climate.lounge",
+                target_temp_low=70.0,
+                target_temp_high=71.5,
+            ),
         )
         hass.services.async_call.assert_awaited_once_with(
             "climate",
             "set_temperature",
             {
                 "entity_id": "climate.lounge",
-                "target_temp_low": 19.0,
-                "target_temp_high": 21.0,
+                "target_temp_low": 70.0,
+                "target_temp_high": 73.0,
             },
             blocking=True,
         )
@@ -1418,7 +1451,16 @@ class TestHeatingBridgeAndFlows(unittest.IsolatedAsyncioTestCase):
             blocking=True,
         )
 
-        # 3. Rejected off -> heat_cool clears dependent setpoint rather than deferring
+        # 3. Switching range entity to cool mode clears target_temp_low/high
+        range_ac.state = "cool"
+        range_ac.attributes["temperature"] = 21.5
+        cool_lounge = build_heating_zones(hass, entry)["climate.lounge"]
+        assert cool_lounge.system_mode == "cool"
+        assert cool_lounge.target_temp_low is None
+        assert cool_lounge.target_temp_high is None
+        assert cool_lounge.target_temperature == 21.5
+
+        # 4. Rejected off -> heat_cool clears dependent setpoint rather than deferring
         range_ac.state = "off"
         range_ac.attributes["target_temp_low"] = None
         range_ac.attributes["target_temp_high"] = None
@@ -1433,6 +1475,355 @@ class TestHeatingBridgeAndFlows(unittest.IsolatedAsyncioTestCase):
             ),
         )
         assert "climate.lounge" not in entry.runtime_data.pending_heating_commands
+        for task_coro in scheduled_tasks:
+            task_coro.close()
+
+    async def test_range_reconciliation_retains_confirmed_leg_gap_and_effective_span(
+        self,
+    ) -> None:
+        """Confirmed leg stays masked, mixed gap violations clear, and span holds."""
+        hass = MagicMock()
+        hass.config.units.temperature_unit = UnitOfTemperature.CELSIUS
+        hass.services.async_call = AsyncMock()
+        scheduled_tasks: list[object] = []
+        hass.async_create_task = MagicMock(side_effect=scheduled_tasks.append)
+
+        range_ac = SimpleNamespace(
+            state="heat_cool",
+            attributes={
+                "friendly_name": "Lounge AC",
+                "current_temperature": 21.0,
+                "target_temp_low": 20.0,
+                "target_temp_high": 21.5,
+                "hvac_modes": ["off", "heat_cool"],
+                "min_temp": 16.0,
+                "max_temp": 30.0,
+                "supported_features": (
+                    ClimateEntityFeature.TARGET_TEMPERATURE
+                    | ClimateEntityFeature.TARGET_TEMPERATURE_RANGE
+                ),
+            },
+        )
+        hass.states.get = MagicMock(return_value=range_ac)
+
+        entry = _make_mock_entry()
+        entry.data[CONF_CLIMATE_ENTITIES] = ["climate.lounge"]
+        entry.runtime_data = TewkeData(
+            host="192.168.1.50",
+            tap=MagicMock(
+                resources={"heating": MagicMock()},
+                set_heating=AsyncMock(
+                    side_effect=lambda zones, active=True: HeatingData(
+                        active=active, zones=zones
+                    )
+                ),
+            ),
+            coordinator=MagicMock(data={}),
+            scene_control_types={},
+        )
+
+        # 1. Split 19.5..21.5 confirms low while protecting against delayed 20..21.5
+        build_heating_zones(hass, entry)
+        await async_handle_heating_command(
+            hass,
+            entry,
+            HeatingCommandData(
+                zone_id="climate.lounge",
+                target_temp_low=19.5,
+                target_temp_high=22.0,
+            ),
+        )
+        range_ac.attributes["target_temp_low"] = 19.5
+        z1 = build_heating_zones(hass, entry)["climate.lounge"]
+        assert (z1.target_temp_low, z1.target_temp_high) == (19.5, 22.0)
+
+        range_ac.attributes["target_temp_low"] = 20.0
+        z2 = build_heating_zones(hass, entry)["climate.lounge"]
+        assert (z2.target_temp_low, z2.target_temp_high) == (19.5, 22.0)
+
+        # Complete settlement clears pending expectations
+        range_ac.attributes["target_temp_low"] = 19.5
+        range_ac.attributes["target_temp_high"] = 22.0
+        z3 = build_heating_zones(hass, entry)["climate.lounge"]
+        assert (z3.target_temp_low, z3.target_temp_high) == (19.5, 22.0)
+
+        # 2. Mixed 22..22.5 would violate 1.5°C min_temp_gap -> accept external 20..22.5
+        range_ac.attributes["target_temp_low"] = 20.0
+        range_ac.attributes["target_temp_high"] = 24.0
+        build_heating_zones(hass, entry)
+        await async_handle_heating_command(
+            hass,
+            entry,
+            HeatingCommandData(
+                zone_id="climate.lounge",
+                target_temp_low=22.0,
+                target_temp_high=26.0,
+            ),
+        )
+        range_ac.attributes["target_temp_low"] = 20.0
+        range_ac.attributes["target_temp_high"] = 20.5
+        z_ext = build_heating_zones(hass, entry)["climate.lounge"]
+        assert (z_ext.target_temp_low, z_ext.target_temp_high) == (20.0, 21.5)
+
+        # 3. Split high report (raw 20..26); scalar 25.0 keeps effective 4°C -> 23..27
+        range_ac.attributes["target_temp_low"] = 20.0
+        range_ac.attributes["target_temp_high"] = 24.0
+        build_heating_zones(hass, entry)
+        await async_handle_heating_command(
+            hass,
+            entry,
+            HeatingCommandData(
+                zone_id="climate.lounge",
+                target_temp_low=22.0,
+                target_temp_high=26.0,
+            ),
+        )
+        range_ac.attributes["target_temp_high"] = 26.0
+        hass.services.async_call.reset_mock()
+        await async_handle_heating_command(
+            hass,
+            entry,
+            HeatingCommandData(zone_id="climate.lounge", target_temperature=25.0),
+        )
+        hass.services.async_call.assert_awaited_once_with(
+            "climate",
+            "set_temperature",
+            {
+                "entity_id": "climate.lounge",
+                "target_temp_low": 23.0,
+                "target_temp_high": 27.0,
+            },
+            blocking=True,
+        )
+        for task_coro in scheduled_tasks:
+            task_coro.close()
+
+    async def test_range_reconciliation_partial_leg_dynamic_bounds_and_tight_grid(
+        self,
+    ) -> None:
+        """Partial updates keep cleared legs, bound shifts drop pairs, grids fit."""
+        hass = MagicMock()
+        hass.config.units.temperature_unit = UnitOfTemperature.CELSIUS
+        hass.services.async_call = AsyncMock()
+        scheduled_tasks: list[object] = []
+        hass.async_create_task = MagicMock(side_effect=scheduled_tasks.append)
+
+        range_ac = SimpleNamespace(
+            state="heat_cool",
+            attributes={
+                "friendly_name": "Lounge AC",
+                "current_temperature": 23.0,
+                "target_temp_low": 20.0,
+                "target_temp_high": 24.0,
+                "hvac_modes": ["off", "heat_cool"],
+                "min_temp": 16.0,
+                "max_temp": 30.0,
+                "supported_features": (
+                    ClimateEntityFeature.TARGET_TEMPERATURE
+                    | ClimateEntityFeature.TARGET_TEMPERATURE_RANGE
+                ),
+            },
+        )
+        hass.states.get = MagicMock(return_value=range_ac)
+
+        entry = _make_mock_entry()
+        entry.data[CONF_CLIMATE_ENTITIES] = ["climate.lounge"]
+        entry.runtime_data = TewkeData(
+            host="192.168.1.50",
+            tap=MagicMock(
+                resources={"heating": MagicMock()},
+                set_heating=AsyncMock(
+                    side_effect=lambda zones, active=True: HeatingData(
+                        active=active, zones=zones
+                    )
+                ),
+            ),
+            coordinator=MagicMock(data={}),
+            scene_control_types={},
+        )
+
+        # 1. Cleared leg keeps reported raw endpoint across non-partial & partial ticks
+        build_heating_zones(hass, entry)
+        await async_handle_heating_command(
+            hass,
+            entry,
+            HeatingCommandData(
+                zone_id="climate.lounge",
+                target_temp_low=18.0,
+                target_temp_high=22.0,
+            ),
+        )
+        range_ac.attributes["target_temp_high"] = 21.0
+        z_ext_high = build_heating_zones(hass, entry)["climate.lounge"]
+        assert (z_ext_high.target_temp_low, z_ext_high.target_temp_high) == (
+            18.0,
+            21.0,
+        )
+        range_ac.attributes["current_temperature"] = 22.5
+        z_followup = build_heating_zones(hass, entry)["climate.lounge"]
+        assert (z_followup.target_temp_low, z_followup.target_temp_high) == (
+            18.0,
+            21.0,
+        )
+        range_ac.attributes["target_temp_low"] = None
+        z_partial = build_heating_zones(hass, entry)["climate.lounge"]
+        assert (z_partial.target_temp_low, z_partial.target_temp_high) == (
+            18.0,
+            21.0,
+        )
+
+        # 2. Dynamic min_temp increase clears out-of-bounds pending range permanently
+        range_ac.attributes["min_temp"] = 16.0
+        range_ac.attributes["max_temp"] = 30.0
+        range_ac.attributes["target_temp_low"] = 20.0
+        range_ac.attributes["target_temp_high"] = 24.0
+        build_heating_zones(hass, entry)
+        await async_handle_heating_command(
+            hass,
+            entry,
+            HeatingCommandData(
+                zone_id="climate.lounge",
+                target_temp_low=22.0,
+                target_temp_high=26.0,
+            ),
+        )
+        range_ac.attributes["min_temp"] = 23.0
+        z_bounds = build_heating_zones(hass, entry)["climate.lounge"]
+        assert z_bounds.min_temp == 23.0
+        assert (z_bounds.target_temp_low, z_bounds.target_temp_high) == (23.0, 24.5)
+        range_ac.attributes["min_temp"] = 16.0
+        z_restored = build_heating_zones(hass, entry)["climate.lounge"]
+        assert (z_restored.target_temp_low, z_restored.target_temp_high) == (20.0, 24.0)
+
+        # 3. Non-grid-aligned tight bounds (16.1..17.6 at 0.5 step) advertise 1.0 gap
+        range_ac.attributes["min_temp"] = 16.1
+        range_ac.attributes["max_temp"] = 17.6
+        range_ac.attributes["current_temperature"] = 17.0
+        range_ac.attributes["target_temp_low"] = None
+        range_ac.attributes["target_temp_high"] = None
+        z_tight = build_heating_zones(hass, entry)["climate.lounge"]
+        assert z_tight.min_temp_gap == 1.0
+        assert (z_tight.target_temp_low, z_tight.target_temp_high) == (16.5, 17.5)
+
+        for task_coro in scheduled_tasks:
+            task_coro.close()
+
+    async def test_upward_non_overlapping_range_and_single_point_grid(self) -> None:
+        """Upward range moves avoid swap; single-point grids keep step gap."""
+        hass = MagicMock()
+        hass.config.units.temperature_unit = UnitOfTemperature.CELSIUS
+        hass.services.async_call = AsyncMock()
+        scheduled_tasks: list[object] = []
+        hass.async_create_task = MagicMock(side_effect=scheduled_tasks.append)
+
+        range_ac = SimpleNamespace(
+            state="heat_cool",
+            attributes={
+                "friendly_name": "Lounge AC",
+                "current_temperature": 19.0,
+                "target_temp_low": 18.0,
+                "target_temp_high": 20.0,
+                "hvac_modes": ["off", "heat_cool"],
+                "min_temp": 16.0,
+                "max_temp": 30.0,
+                "supported_features": (
+                    ClimateEntityFeature.TARGET_TEMPERATURE
+                    | ClimateEntityFeature.TARGET_TEMPERATURE_RANGE
+                ),
+            },
+        )
+        hass.states.get = MagicMock(return_value=range_ac)
+
+        entry = _make_mock_entry()
+        entry.data[CONF_CLIMATE_ENTITIES] = ["climate.lounge"]
+        entry.runtime_data = TewkeData(
+            host="192.168.1.50",
+            tap=MagicMock(
+                resources={"heating": MagicMock()},
+                set_heating=AsyncMock(
+                    side_effect=lambda zones, active=True: HeatingData(
+                        active=active, zones=zones
+                    )
+                ),
+            ),
+            coordinator=MagicMock(data={}),
+            scene_control_types={},
+        )
+
+        # 1. Upward non-overlapping move (18..20 -> 22..25, new_low > old_high)
+        build_heating_zones(hass, entry)
+        await async_handle_heating_command(
+            hass,
+            entry,
+            HeatingCommandData(
+                zone_id="climate.lounge",
+                target_temp_low=22.0,
+                target_temp_high=25.0,
+            ),
+        )
+        z_up = build_heating_zones(hass, entry)["climate.lounge"]
+        assert (z_up.target_temp_low, z_up.target_temp_high) == (22.0, 25.0)
+        assert z_up.target_temperature == 23.5
+
+        # 2. Single-point grid (16.1..16.9 at 0.5 step) keeps 0.5 gap and holds pending
+        range_ac.attributes["min_temp"] = 16.1
+        range_ac.attributes["max_temp"] = 16.9
+        range_ac.attributes["current_temperature"] = 16.5
+        range_ac.attributes["target_temp_low"] = 16.2
+        range_ac.attributes["target_temp_high"] = 16.8
+        z_single = build_heating_zones(hass, entry)["climate.lounge"]
+        assert z_single.min_temp_gap == 0.5
+
+        await async_handle_heating_command(
+            hass,
+            entry,
+            HeatingCommandData(
+                zone_id="climate.lounge",
+                target_temp_low=16.5,
+                target_temp_high=16.5,
+            ),
+        )
+        z_single_pending = build_heating_zones(hass, entry)["climate.lounge"]
+        assert (
+            z_single_pending.target_temp_low,
+            z_single_pending.target_temp_high,
+        ) == (16.5, 16.5)
+        range_ac.attributes["target_temp_low"] = 16.5
+        range_ac.attributes["target_temp_high"] = 16.5
+        z_single_settled = build_heating_zones(hass, entry)["climate.lounge"]
+        assert (
+            z_single_settled.target_temp_low,
+            z_single_settled.target_temp_high,
+        ) == (16.5, 16.5)
+
+        # 3. Sub-step zero-grid interval (16.1..16.4 at 1.0 step) keeps scalar span
+        range_ac.attributes["min_temp"] = 16.1
+        range_ac.attributes["max_temp"] = 16.4
+        range_ac.attributes["target_temp_step"] = 1.0
+        range_ac.attributes["supported_features"] = (
+            ClimateEntityFeature.TARGET_TEMPERATURE_RANGE
+        )
+        range_ac.attributes["target_temp_low"] = 16.15
+        range_ac.attributes["target_temp_high"] = 16.35
+        hass.services.async_call.reset_mock()
+        await async_handle_heating_command(
+            hass,
+            entry,
+            HeatingCommandData(zone_id="climate.lounge", target_temperature=16.25),
+        )
+        hass.services.async_call.assert_awaited_once_with(
+            "climate",
+            "set_temperature",
+            {
+                "entity_id": "climate.lounge",
+                "target_temp_low": 16.1,
+                "target_temp_high": 16.4,
+            },
+            blocking=True,
+        )
+        z_substep = build_heating_zones(hass, entry)["climate.lounge"]
+        assert (z_substep.target_temp_low, z_substep.target_temp_high) == (16.1, 16.4)
+
         for task_coro in scheduled_tasks:
             task_coro.close()
 

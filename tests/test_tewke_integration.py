@@ -5,7 +5,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import unittest
+from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -619,23 +621,190 @@ class TestEntitiesAndDiagnostics(unittest.IsolatedAsyncioTestCase):
 
 
 class TestConfigFlowUserStep(unittest.IsolatedAsyncioTestCase):
-    """Test manual user config flow step."""
+    """Test discovery-first user config flow menu and manual fallback steps."""
 
-    async def test_user_step_connection_error_shows_form_error(self) -> None:
-        """Test that a connection failure in async_step_user sets cannot_connect."""
+    async def test_user_step_shows_discovery_first_menu(self) -> None:
+        """Verify async_step_user shows the discovery-first menu."""
+        flow = TewkeConfigFlow()
+        flow.hass = MagicMock()
+
+        result = await flow.async_step_user()
+
+        assert result["type"] == "menu"
+        assert result["step_id"] == "user"
+        assert result["menu_options"] == ["auto_discovery", "manual"]
+
+    async def test_auto_discovery_step_aborts_with_instructions(self) -> None:
+        """Verify choosing auto_discovery aborts cleanly with guidance."""
+        flow = TewkeConfigFlow()
+        flow.hass = MagicMock()
+
+        result = await flow.async_step_auto_discovery()
+
+        assert result["type"] == "abort"
+        assert result["reason"] == "auto_discovery"
+
+    async def test_manual_step_initial_form_and_blank_host_validation(self) -> None:
+        """Verify async_step_manual renders form and rejects blank host strings."""
+        flow = TewkeConfigFlow()
+        flow.hass = MagicMock()
+
+        initial = await flow.async_step_manual()
+        assert initial["type"] == "form"
+        assert initial["step_id"] == "manual"
+        assert initial["errors"] == {}
+
+        with patch("custom_components.tewke.config_flow.pytewke.Tap") as mock_tap_cls:
+            blank = await flow.async_step_manual({CONF_HOST: "   "})
+            assert blank["type"] == "form"
+            assert blank["step_id"] == "manual"
+            assert blank["errors"] == {"base": "cannot_connect"}
+            mock_tap_cls.assert_not_called()
+
+    async def test_manual_step_connection_error_shows_form_error(self) -> None:
+        """Verify connection and timeout errors in async_step_manual close Tap."""
+        flow = TewkeConfigFlow()
+        flow.hass = MagicMock()
+
+        for exc in (PyTewkeDiscoveryError("boom"), TimeoutError("timed out")):
+            with patch(
+                "custom_components.tewke.config_flow.pytewke.Tap"
+            ) as mock_tap_cls:
+                mock_tap = mock_tap_cls.return_value
+                mock_tap.discover = AsyncMock(side_effect=exc)
+                mock_tap.close = AsyncMock()
+
+                result = await flow.async_step_manual({CONF_HOST: "192.168.1.99"})
+
+                assert result["type"] == "form"
+                assert result["step_id"] == "manual"
+                assert result["errors"] == {"base": "cannot_connect"}
+                mock_tap.close.assert_awaited_once()
+
+    async def test_manual_step_missing_unique_id_aborts(self) -> None:
+        """Verify async_step_manual closes Tap and aborts when unique_id is absent."""
         flow = TewkeConfigFlow()
         flow.hass = MagicMock()
 
         with patch("custom_components.tewke.config_flow.pytewke.Tap") as mock_tap_cls:
             mock_tap = mock_tap_cls.return_value
-            mock_tap.discover = AsyncMock(side_effect=PyTewkeDiscoveryError("boom"))
+            mock_tap.wall_dock_id = None
+            mock_tap.discover = AsyncMock()
+            mock_tap.get_config = AsyncMock(
+                return_value=ConfigData(
+                    roomId="r1",
+                    roomName="Study",
+                    deviceName="Study Tap",
+                    hardwareId="",
+                    tewkeOsVersion="1.2.0",
+                )
+            )
             mock_tap.close = AsyncMock()
 
-            result = await flow.async_step_user({CONF_HOST: "192.168.1.99"})
+            result = await flow.async_step_manual({CONF_HOST: " 192.168.1.50 "})
 
-            assert result["type"] == "form"
-            assert result["errors"] == {"base": "cannot_connect"}
+            assert result["type"] == "abort"
+            assert result["reason"] == "cannot_identify"
             mock_tap.close.assert_awaited_once()
+
+    async def test_manual_step_success_sets_unique_id_and_proceeds(self) -> None:
+        """Verify valid manual host sets unique_id and transitions to scene step."""
+        flow = TewkeConfigFlow()
+        flow.hass = MagicMock()
+        flow.async_set_unique_id = AsyncMock()
+        flow._abort_if_unique_id_configured = MagicMock()
+        flow.async_step_confirm_control_types = AsyncMock(
+            return_value={"type": "form", "step_id": "confirm_control_types"}
+        )
+
+        with patch("custom_components.tewke.config_flow.pytewke.Tap") as mock_tap_cls:
+            mock_tap = mock_tap_cls.return_value
+            mock_tap.wall_dock_id = "dock_123"
+            mock_tap.discover = AsyncMock()
+            mock_tap.get_config = AsyncMock(
+                return_value=ConfigData(
+                    roomId="r1",
+                    roomName="Kitchen",
+                    deviceName="Kitchen Tap",
+                    hardwareId="dock_123",
+                    tewkeOsVersion="1.3.0",
+                )
+            )
+            mock_tap.close = AsyncMock()
+
+            result = await flow.async_step_manual({CONF_HOST: " 192.168.1.60 "})
+
+            mock_tap_cls.assert_called_once_with("192.168.1.60")
+            flow.async_set_unique_id.assert_awaited_once_with(
+                "dock_123", raise_on_progress=False
+            )
+            flow._abort_if_unique_id_configured.assert_called_once_with(
+                updates={CONF_HOST: "192.168.1.60"},
+                reload_on_update=False,
+            )
+            assert flow._discovered_host == "192.168.1.60"
+            assert flow._discovered_name == "Kitchen Tap"
+            assert flow._room_name == "Kitchen"
+            assert result["step_id"] == "confirm_control_types"
+
+    async def test_manual_step_falls_back_to_wall_dock_id_and_host_title(self) -> None:
+        """Verify manual setup falls back to wall_dock_id and Tewke (host) name."""
+        flow = TewkeConfigFlow()
+        flow.hass = MagicMock()
+        flow.async_set_unique_id = AsyncMock()
+        flow._abort_if_unique_id_configured = MagicMock()
+        flow.async_step_confirm_control_types = AsyncMock(
+            return_value={"type": "form", "step_id": "confirm_control_types"}
+        )
+
+        with patch("custom_components.tewke.config_flow.pytewke.Tap") as mock_tap_cls:
+            mock_tap = mock_tap_cls.return_value
+            mock_tap.wall_dock_id = "dock_fallback"
+            mock_tap.discover = AsyncMock()
+            mock_tap.get_config = AsyncMock(
+                return_value=ConfigData(
+                    roomId="r1",
+                    roomName="Hall",
+                    deviceName="",
+                    hardwareId="",
+                    tewkeOsVersion="1.3.0",
+                )
+            )
+            mock_tap.close = AsyncMock()
+
+            await flow.async_step_manual({CONF_HOST: "192.168.1.61"})
+
+            flow.async_set_unique_id.assert_awaited_once_with(
+                "dock_fallback", raise_on_progress=False
+            )
+            assert flow._discovered_name == "Tewke (192.168.1.61)"
+
+    def test_strings_and_en_translations_key_parity(self) -> None:
+        """Verify strings.json and translations/en.json define identical key trees."""
+        comp_dir = (
+            Path(__file__).resolve().parent.parent / "custom_components" / "tewke"
+        )
+        strings = json.loads((comp_dir / "strings.json").read_text(encoding="utf-8"))
+        en_trans = json.loads(
+            (comp_dir / "translations" / "en.json").read_text(encoding="utf-8")
+        )
+
+        def _assert_matching_keys(left: object, right: object, path: str = "") -> None:
+            assert isinstance(left, type(right)), f"Type mismatch at {path}"
+            if isinstance(left, dict) and isinstance(right, dict):
+                assert set(left.keys()) == set(right.keys()), f"Key mismatch at {path}"
+                for key in left:
+                    _assert_matching_keys(left[key], right[key], f"{path}.{key}")
+
+        _assert_matching_keys(strings, en_trans)
+        user_step = strings["config"]["step"]["user"]
+        assert list(user_step["menu_options"].keys()) == ["auto_discovery", "manual"]
+        assert list(user_step["menu_option_descriptions"].keys()) == [
+            "auto_discovery",
+            "manual",
+        ]
+        assert "auto_discovery" in strings["config"]["abort"]
+        assert "manual" in strings["config"]["step"]
 
 
 class TestHeatingBridgeAndFlows(unittest.IsolatedAsyncioTestCase):

@@ -5,6 +5,7 @@
 		},
 		"abort": {
 			"already_configured": "Device is already configured.",
+			"auto_discovery": "Enable Home Assistant (BETA) for each Tap in the Tewke mobile app under Settings > Tap advanced settings > Local integrations. Once enabled on the same local network, your Taps will appear automatically under Settings > Devices & services.",
 			"cannot_connect": "Failed to connect",
 			"cannot_identify": "Unable to determine a unique ID for this device. Please check your device and network configuration.",
 			"no_devices_found": "No devices found on the network.",
@@ -12,10 +13,25 @@
 		},
 		"step": {
 			"user": {
-				"title": "Connect to Tewke Tap",
-				"description": "Enter the IP address or hostname of your Tewke Tap Panel.",
+				"title": "Automatic discovery recommended",
+				"description": "Tewke Taps are designed to be discovered automatically by Home Assistant rather than added manually.\n\n1. Open the **Tewke** mobile app and select a Tap.\n2. Go to **Settings** > **Tap advanced settings** > **Local integrations**.\n3. Turn on **Home Assistant (BETA)**.\n\nOnce enabled on the same local network, close this dialog and Home Assistant will automatically discover your Taps under **Settings** > **Devices & services**.",
+				"menu_options": {
+					"auto_discovery": "Use automatic discovery (recommended)",
+					"manual": "Enter IP address or hostname manually (advanced)"
+				},
+				"menu_option_descriptions": {
+					"auto_discovery": "Close this setup window and let Home Assistant discover your Taps automatically.",
+					"manual": "Only use manual setup if mDNS/Zeroconf discovery cannot reach Home Assistant (for example, across separate VLANs)."
+				}
+			},
+			"manual": {
+				"title": "Connect to Tewke Tap manually",
+				"description": "Automatic discovery is recommended: enable **Home Assistant (BETA)** on your Tap in the Tewke mobile app and let Home Assistant discover it automatically.\n\nOnly enter an IP address or hostname below if automatic mDNS/Zeroconf discovery is unavailable on your network.",
 				"data": {
 					"host": "Host"
+				},
+				"data_description": {
+					"host": "The IP address or local hostname of your Tewke Tap."
 				}
 			},
 			"zeroconf_confirm": {

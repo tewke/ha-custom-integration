@@ -36,13 +36,21 @@ that controls something other than lights from the rest of the Scenes.
 
 ## Prerequisites
 
-Before you can use this integration, you need to enable the CoAP server on
-your Tewke Tap Panel. The controls for this will be available in the Tewke
-mobile app when the feature is ready for general availability. To enable CoAP
-now, please reach out to Tewke at <contact@tewke.com> for instructions.
+Before you can use this integration, enable local Home Assistant discovery on
+each Tewke Tap in the Tewke mobile app:
 
-You will also need to have [HACS](https://www.hacs.xyz/) installed on your
-instance of Home Assistant.
+1. Make sure your Tewke Tap is connected to the same local network as your Home
+   Assistant instance.
+2. Open the **Tewke** mobile app and select the Tap you want to add.
+3. Go to **Settings** > **Tap advanced settings** > **Local integrations**.
+4. Turn on **Home Assistant (BETA)**.
+
+Once enabled, Home Assistant will automatically discover your Tap under
+**Settings** > **Devices & services**.
+
+If you are installing via HACS rather than the Home Assistant Marketplace, you
+will also need [HACS](https://www.hacs.xyz/) installed on your instance of Home
+Assistant.
 
 ## How to install
 

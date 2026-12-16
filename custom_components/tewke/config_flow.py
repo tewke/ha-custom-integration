@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from typing import TYPE_CHECKING
 
 import pytewke
@@ -31,8 +32,10 @@ from .const import (
     LOGGER,
 )
 from .heating import (
+    async_fetch_and_resolve_heating_enabled,
     get_configured_climate_entities,
     get_configured_primary_climate_entity,
+    set_heating_enabled,
     tap_supports_heating,
 )
 from .util import _get_default_scene_fan_dimming
@@ -42,6 +45,7 @@ if TYPE_CHECKING:
 
     from homeassistant.config_entries import ConfigEntry
     from homeassistant.helpers.service_info.zeroconf import ZeroconfServiceInfo
+    from pytewke.data import HeatingData
 
     from .coordinator import TewkeCoordinator
 
@@ -105,6 +109,7 @@ class TewkeConfigFlow(ConfigFlow, domain=DOMAIN):
     _disabled_scenes: list[str]
     _climate_entities: list[str]
     _primary_climate_entity: str | None = None
+    _tap_heating_data: HeatingData | None = None
     _scenes: dict[str, Scene]
     _tap: pytewke.Tap | None = None
 
@@ -408,9 +413,25 @@ class TewkeConfigFlow(ConfigFlow, domain=DOMAIN):
         )
 
     async def _async_next_after_scenes(self) -> ConfigFlowResult:
-        """Proceed to heating setup if supported by the Tap, else confirmation."""
+        """Proceed to heating setup if enabled on the Tap, else confirmation."""
         if self._tap is not None and tap_supports_heating(self._tap):
-            return await self.async_step_heating()
+            (
+                resolved,
+                tap_heating,
+                had_error,
+            ) = await async_fetch_and_resolve_heating_enabled(self._tap)
+            self._tap_heating_data = tap_heating
+            show_heating = (
+                resolved
+                if isinstance(resolved, bool)
+                else (
+                    bool(getattr(self, "_climate_entities", None))
+                    if had_error
+                    else True
+                )
+            )
+            if show_heating:
+                return await self.async_step_heating()
         return await self.async_step_confirmation()
 
     async def async_step_heating(
@@ -443,18 +464,20 @@ class TewkeConfigFlow(ConfigFlow, domain=DOMAIN):
             return await self.async_step_confirmation()
 
         if not existing_entities and self._tap is not None:
-            try:
-                tap_heating = await self._tap.get_heating()
-                if tap_heating.active and tap_heating.zones:
-                    existing_entities = list(tap_heating.zones.keys())
-                    existing_primary = next(
-                        (z.id for z in tap_heating.zones.values() if z.is_this_room),
-                        None,
-                    )
-                    self._climate_entities = existing_entities
-                    self._primary_climate_entity = existing_primary
-            except BasePyTewkeError, TimeoutError:
-                LOGGER.debug("Unable to read existing heating state from Tap")
+            tap_heating = getattr(self, "_tap_heating_data", None)
+            if tap_heating is None:
+                try:
+                    tap_heating = await self._tap.get_heating()
+                except BasePyTewkeError, TimeoutError:
+                    LOGGER.debug("Unable to read existing heating state from Tap")
+            if tap_heating is not None and tap_heating.active and tap_heating.zones:
+                existing_entities = list(tap_heating.zones.keys())
+                existing_primary = next(
+                    (z.id for z in tap_heating.zones.values() if z.is_this_room),
+                    None,
+                )
+                self._climate_entities = existing_entities
+                self._primary_climate_entity = existing_primary
 
         schema_fields: dict[Any, Any] = {
             vol.Optional(
@@ -568,6 +591,80 @@ class TewkeOptionsFlow(OptionsFlow):
             )
         return fan_scenes
 
+    async def _async_resolve_options_heating(
+        self,
+        entry: ConfigEntry,
+        tap: Any,
+        coordinator: TewkeCoordinator | None,
+        runtime_data: Any,
+    ) -> tuple[bool, HeatingData | None]:
+        """Re-check heating enablement when opening the options flow."""
+        if tap is None or not tap_supports_heating(tap):
+            return False, None
+
+        config_data = (
+            coordinator.data.get("config") if coordinator and coordinator.data else None
+        )
+        prior_enabled = getattr(runtime_data, "heating_enabled", None)
+        (
+            resolved,
+            fresh_heating,
+            had_error,
+        ) = await async_fetch_and_resolve_heating_enabled(tap, config_data=config_data)
+        if (
+            fresh_heating is not None
+            and coordinator is not None
+            and coordinator.data is not None
+        ):
+            coordinator.data = {**coordinator.data, "heating": copy.copy(fresh_heating)}
+        if isinstance(resolved, bool):
+            set_heating_enabled(self.hass, entry, enabled=resolved)
+            return resolved, fresh_heating
+        if had_error:
+            fallback = (
+                prior_enabled
+                if isinstance(prior_enabled, bool)
+                else bool(get_configured_climate_entities(entry))
+            )
+            return fallback, fresh_heating
+        return prior_enabled is not False, fresh_heating
+
+    def _build_heating_options_fields(
+        self,
+        entry: ConfigEntry,
+        coordinator: TewkeCoordinator | None,
+    ) -> dict[Any, Any]:
+        """Build climate entity selector schema fields with live/cached defaults."""
+        existing_entities = get_configured_climate_entities(entry)
+        existing_primary = get_configured_primary_climate_entity(entry)
+        if (
+            not existing_entities
+            and CONF_CLIMATE_ENTITIES not in entry.options
+            and CONF_CLIMATE_ENTITIES not in entry.data
+        ):
+            tap_heating = getattr(self, "_fresh_heating", None) or (
+                coordinator.data.get("heating")
+                if coordinator is not None and coordinator.data
+                else None
+            )
+            if tap_heating is not None and tap_heating.active and tap_heating.zones:
+                existing_entities = list(tap_heating.zones.keys())
+                existing_primary = next(
+                    (z.id for z in tap_heating.zones.values() if z.is_this_room),
+                    None,
+                )
+        return {
+            vol.Optional(
+                CONF_CLIMATE_ENTITIES,
+                default=[],
+                description={"suggested_value": existing_entities},
+            ): _CLIMATE_ENTITIES_SELECTOR,
+            vol.Optional(
+                CONF_PRIMARY_CLIMATE_ENTITY,
+                description={"suggested_value": existing_primary},
+            ): _PRIMARY_CLIMATE_ENTITY_SELECTOR,
+        }
+
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
@@ -581,7 +678,23 @@ class TewkeOptionsFlow(OptionsFlow):
             runtime_data, "coordinator", None
         )
         tap = getattr(runtime_data, "tap", None)
-        supports_heating = tap_supports_heating(tap) if tap is not None else False
+        if user_input is None:
+            supports_heating, fresh_heating = await self._async_resolve_options_heating(
+                entry, tap, coordinator, runtime_data
+            )
+            self._supports_heating = supports_heating
+            self._fresh_heating = fresh_heating
+        else:
+            cached_supports = getattr(self, "_supports_heating", None)
+            supports_heating = (
+                cached_supports
+                if isinstance(cached_supports, bool)
+                else (
+                    tap is not None
+                    and tap_supports_heating(tap)
+                    and getattr(runtime_data, "heating_enabled", None) is not False
+                )
+            )
 
         scenes: dict[str, Scene] = (
             coordinator.data["scenes"] if coordinator and coordinator.data else {}
@@ -638,35 +751,7 @@ class TewkeOptionsFlow(OptionsFlow):
         }
 
         if supports_heating:
-            existing_entities = get_configured_climate_entities(entry)
-            existing_primary = get_configured_primary_climate_entity(entry)
-            if (
-                not existing_entities
-                and CONF_CLIMATE_ENTITIES not in entry.options
-                and CONF_CLIMATE_ENTITIES not in entry.data
-                and coordinator is not None
-                and coordinator.data
-            ):
-                tap_heating = coordinator.data.get("heating")
-                if tap_heating is not None and tap_heating.active and tap_heating.zones:
-                    existing_entities = list(tap_heating.zones.keys())
-                    existing_primary = next(
-                        (z.id for z in tap_heating.zones.values() if z.is_this_room),
-                        None,
-                    )
-            schema_fields[
-                vol.Optional(
-                    CONF_CLIMATE_ENTITIES,
-                    default=[],
-                    description={"suggested_value": existing_entities},
-                )
-            ] = _CLIMATE_ENTITIES_SELECTOR
-            schema_fields[
-                vol.Optional(
-                    CONF_PRIMARY_CLIMATE_ENTITY,
-                    description={"suggested_value": existing_primary},
-                )
-            ] = _PRIMARY_CLIMATE_ENTITY_SELECTOR
+            schema_fields.update(self._build_heating_options_fields(entry, coordinator))
 
         return self.async_show_form(
             step_id="init",

@@ -149,6 +149,7 @@ async def async_get_config_entry_diagnostics(
                 "recovery_scheduler": recovery_scheduler,
             },
             "heating": {
+                "heating_enabled": runtime_data.heating_enabled,
                 "configured_climate_entities": get_configured_climate_entities(entry),
                 "primary_climate_entity": get_configured_primary_climate_entity(entry),
                 "pending_heating_command_zones": sorted(

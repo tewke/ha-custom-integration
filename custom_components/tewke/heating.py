@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import math
 import time
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
+from aiocoap import Code as CoapCode
 from homeassistant.components.climate import (
     ATTR_CURRENT_TEMPERATURE,
     ATTR_FAN_MODE,
@@ -56,7 +58,7 @@ from pytewke.data import (
     HeatingSystemMode,
     HeatingZoneData,
 )
-from pytewke.error import BasePyTewkeError
+from pytewke.error import BasePyTewkeError, PyTewkeCoapError
 
 from .const import (
     CONF_CLIMATE_ENTITIES,
@@ -67,6 +69,8 @@ from .data import PendingZoneCommand
 
 if TYPE_CHECKING:
     from datetime import datetime
+
+    from pytewke.data import ConfigData
 
     from .data import TewkeConfigEntry
 
@@ -87,6 +91,118 @@ def tap_supports_heating(tap: object) -> bool:
     """Return True if the Tap advertises the `/heating` CoAP resource."""
     resources = getattr(tap, "resources", None)
     return isinstance(resources, Mapping) and "heating" in resources
+
+
+async def _async_fetch_heating_snapshot(
+    tap: object,
+) -> tuple[HeatingData | None, bool, bool]:
+    """Fetch `/heating` once, returning `(data, is_forbidden, had_error)`."""
+    get_heating = getattr(tap, "get_heating", None)
+    if not inspect.iscoroutinefunction(get_heating):
+        return None, False, False
+    try:
+        return await get_heating(), False, False
+    except PyTewkeCoapError as err:
+        if err.response_code == CoapCode.FORBIDDEN:
+            return None, True, False
+        LOGGER.debug("Unable to fetch /heating while checking enablement: %s", err)
+        return None, False, True
+    except BasePyTewkeError, TimeoutError:
+        LOGGER.debug("Unable to fetch /heating while checking enablement")
+        return None, False, True
+
+
+def _infer_heating_enabled_from_snapshots(
+    heating_data: HeatingData | None,
+    config_data: ConfigData | None,
+) -> bool | None:
+    """Resolve heating enablement from already-fetched snapshots without probing."""
+    enabled_attr = getattr(heating_data, "enabled", None)
+    if isinstance(enabled_attr, bool):
+        return enabled_attr
+
+    avail = getattr(config_data, "available_resources", None)
+    if isinstance(avail, list) and "heating" not in avail:
+        return False
+
+    if heating_data is not None and (heating_data.active or heating_data.zones):
+        return True
+
+    return None
+
+
+async def _async_probe_heating_enabled(
+    tap: object,
+    heating_data: HeatingData,
+) -> tuple[bool | None, bool]:
+    """Run legacy `tap.check_heating_enabled()`, returning `(result, had_error)`."""
+    check_fn = getattr(tap, "check_heating_enabled", None)
+    if not inspect.iscoroutinefunction(check_fn):
+        return None, False
+    try:
+        probe_result = await check_fn(heating_data=heating_data)
+    except (BasePyTewkeError, TimeoutError) as err:
+        LOGGER.debug("Heating enablement probe failed: %s", err)
+        return None, True
+    return (probe_result if isinstance(probe_result, bool) else None), False
+
+
+async def async_fetch_and_resolve_heating_enabled(
+    tap: object,
+    *,
+    config_data: ConfigData | None = None,
+) -> tuple[bool | None, HeatingData | None, bool]:
+    """
+    Fetch `/heating` at most once and resolve `HA_HEATING` enablement.
+
+    Returns `(resolved, heating_data, had_error)`. When `GET /heating` fails
+    transiently, returns `(None, None, True)` immediately without extra `GET`
+    retries or `POST` probes.
+    """
+    if not tap_supports_heating(tap):
+        return False, None, False
+
+    heating_data, is_forbidden, had_get_error = await _async_fetch_heating_snapshot(tap)
+    if is_forbidden or had_get_error:
+        return (False if is_forbidden else None), None, had_get_error
+
+    inferred = _infer_heating_enabled_from_snapshots(heating_data, config_data)
+    if inferred is not None or heating_data is None:
+        return inferred, heating_data, False
+
+    probe_result, had_probe_error = await _async_probe_heating_enabled(
+        tap, heating_data
+    )
+    return probe_result, heating_data, had_probe_error
+
+
+def set_heating_enabled(
+    hass: HomeAssistant,
+    entry: TewkeConfigEntry,
+    *,
+    enabled: bool,
+) -> None:
+    """Update cached `heating_enabled` and keep the climate listener in sync."""
+    runtime_data = getattr(entry, "runtime_data", None)
+    if runtime_data is None:
+        return
+    prev = runtime_data.heating_enabled
+    runtime_data.heating_enabled = enabled
+    if not enabled:
+        if (
+            prev is not False
+            or getattr(runtime_data, "climate_unsub", None) is not None
+        ):
+            cancel_climate_state_listener(entry)
+        return
+    if prev is False:
+        coordinator = getattr(runtime_data, "coordinator", None)
+        if (
+            coordinator is not None
+            and not getattr(coordinator, "_is_shutdown", False)
+            and coordinator.data is not None
+        ):
+            async_setup_climate_state_listener(hass, entry)
 
 
 def get_configured_climate_entities(entry: TewkeConfigEntry) -> list[str]:
@@ -1191,7 +1307,10 @@ async def async_push_heating_state(
         return None
 
     tap = entry.runtime_data.tap
-    if not tap_supports_heating(tap):
+    if (
+        not tap_supports_heating(tap)
+        or getattr(entry.runtime_data, "heating_enabled", None) is False
+    ):
         return None
 
     climate_entities = get_configured_climate_entities(entry)
@@ -1205,6 +1324,13 @@ async def async_push_heating_state(
         else:
             zones = build_heating_zones(hass, entry)
             updated = await tap.set_heating(zones, active=True)
+    except PyTewkeCoapError as err:
+        if err.response_code == CoapCode.FORBIDDEN:
+            set_heating_enabled(hass, entry, enabled=False)
+            LOGGER.debug("HA heating disabled on Tewke Tap (4.03 Forbidden)")
+            return None
+        LOGGER.warning("Failed to push heating state to Tewke Tap: %s", err)
+        return None
     except (BasePyTewkeError, TimeoutError) as err:
         LOGGER.warning("Failed to push heating state to Tewke Tap: %s", err)
         return None
@@ -1763,7 +1889,11 @@ def async_setup_climate_state_listener(
         runtime_data.climate_unloaded = False
 
     tap = getattr(runtime_data, "tap", None)
-    if tap is None or not tap_supports_heating(tap):
+    if (
+        tap is None
+        or not tap_supports_heating(tap)
+        or getattr(runtime_data, "heating_enabled", None) is False
+    ):
         return
 
     climate_entities = get_configured_climate_entities(entry)

@@ -70,6 +70,7 @@ class TewkeData:
     pending_scenes: dict[str, Scene] = field(default_factory=dict)
     observe_active: bool = False
     resource_health: dict[str, ResourceHealthState] = field(default_factory=dict)
+    heating_enabled: bool | None = None
     initial_heating_sync_done: bool = False
     climate_unsub: Callable[[], None] | None = None
     climate_unloaded: bool = False

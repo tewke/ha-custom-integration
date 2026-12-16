@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import re
 import time
 from typing import TYPE_CHECKING, Any, TypedDict
@@ -20,7 +21,13 @@ from pytewke.error import (
 
 from .const import LOGGER
 from .data import ResourceHealthState
-from .heating import async_push_heating_state, tap_supports_heating
+from .heating import (
+    async_fetch_and_resolve_heating_enabled,
+    async_push_heating_state,
+    get_configured_climate_entities,
+    set_heating_enabled,
+    tap_supports_heating,
+)
 from .util import async_setup_observe, reconcile_authoritative_scenes
 
 if TYPE_CHECKING:
@@ -97,7 +104,7 @@ async def _fetch_optional[T](
 ) -> tuple[T | None, bool]:
     """Fetch an optional resource from the Tap, returning `(value, succeeded)`."""
     try:
-        return await fn(), True
+        value = await fn()
     except (
         PyTewkeCoapError,
         PyTewkeInvalidResponseError,
@@ -106,6 +113,7 @@ async def _fetch_optional[T](
     ) as err:
         LOGGER.debug("%s data not available from Tewke Tap: %s", label, err)
         return fallback, False
+    return (copy.copy(value) if value is not None else None), True
 
 
 async def _fetch_with_retries[T](fn: Callable[[], Awaitable[T]]) -> T:
@@ -163,6 +171,7 @@ class TewkeCoordinator(DataUpdateCoordinator[TewkeCoordinatorData]):
     _observation_timeout_unsub: Callable[[], None] | None = None
     _legacy_poll_unsub: Callable[[], None] | None = None
     _legacy_poll_task: asyncio.Task[None] | None = None
+    _heating_refresh_task: asyncio.Task[None] | None = None
     _retry_tasks: dict[str, asyncio.Task[None]] | None = None
     _prev_available_resources: frozenset[str] | None = None
     _prev_config_room_id: str | None = None
@@ -390,6 +399,7 @@ class TewkeCoordinator(DataUpdateCoordinator[TewkeCoordinatorData]):
         if self._legacy_poll_task is not None and not self._legacy_poll_task.done():
             self._legacy_poll_task.cancel()
         self._legacy_poll_task = None
+        self._cancel_heating_refresh_task()
         if self._retry_tasks:
             for task in list(self._retry_tasks.values()):
                 if not task.done():
@@ -595,7 +605,12 @@ class TewkeCoordinator(DataUpdateCoordinator[TewkeCoordinatorData]):
                 self.config_entry.runtime_data.tap.wall_dock_id,
                 prev_attempts,
             )
-        if resource_name == "heating" and self.data is not None:
+        if (
+            resource_name == "heating"
+            and self.data is not None
+            and getattr(self.config_entry.runtime_data, "heating_enabled", None)
+            is not False
+        ):
             self.hass.async_create_task(
                 async_push_heating_state(self.hass, self.config_entry)
             )
@@ -678,8 +693,66 @@ class TewkeCoordinator(DataUpdateCoordinator[TewkeCoordinatorData]):
         state.next_retry_at = self._monotonic_fn()
         self._reschedule_retry_timer()
 
+    def _cancel_heating_refresh_task(self) -> None:
+        if (
+            self._heating_refresh_task is not None
+            and not self._heating_refresh_task.done()
+        ):
+            self._heating_refresh_task.cancel()
+        self._heating_refresh_task = None
+
+    def _sync_config_heating_availability(
+        self,
+        config: ConfigData,
+        *,
+        now_heating: bool,
+        prev_avail: frozenset[str] | None,
+        allow_heating_refresh: bool = True,
+    ) -> None:
+        """Apply `/config` heating availability changes without wiping active zones."""
+        if not now_heating:
+            self._cancel_heating_refresh_task()
+            set_heating_enabled(self.hass, self.config_entry, enabled=False)
+            return
+
+        prev_heating = prev_avail is not None and "heating" in prev_avail
+        if prev_avail is None or prev_heating or not allow_heating_refresh:
+            return
+
+        if (
+            not self._is_shutdown
+            and self.data is not None
+            and not get_configured_climate_entities(self.config_entry)
+        ):
+            if self._heating_refresh_task is None or self._heating_refresh_task.done():
+                self._heating_refresh_task = self.hass.async_create_task(
+                    self._async_enable_heating_from_config(config)
+                )
+            return
+        set_heating_enabled(self.hass, self.config_entry, enabled=True)
+
+    async def _async_enable_heating_from_config(self, config: ConfigData) -> None:
+        """Refresh `/heating` before enabling listener so unconfigured zones adopt."""
+        try:
+            if self._is_shutdown or self.data is None:
+                return
+            runtime_data = getattr(self.config_entry, "runtime_data", None)
+            if runtime_data is None or not tap_supports_heating(runtime_data.tap):
+                return
+            await self._async_refresh_heating(
+                runtime_data.tap, self.data.get("heating"), config
+            )
+        finally:
+            if self._heating_refresh_task is asyncio.current_task():
+                self._heating_refresh_task = None
+
     @callback
-    def handle_config_available_resources(self, config: ConfigData) -> None:
+    def handle_config_available_resources(
+        self,
+        config: ConfigData,
+        *,
+        allow_heating_refresh: bool = True,
+    ) -> None:
         """Wake unhealthy resources newly advertised in `/config`."""
         avail = getattr(config, "available_resources", None)
         if isinstance(avail, list):
@@ -689,6 +762,14 @@ class TewkeCoordinator(DataUpdateCoordinator[TewkeCoordinatorData]):
             self._prev_config_room_id = config.room_id
             self._seen_initial_config = True
             newly_added = new_avail if prev_avail is None else (new_avail - prev_avail)
+            runtime_data = getattr(self.config_entry, "runtime_data", None)
+            if runtime_data is not None and tap_supports_heating(runtime_data.tap):
+                self._sync_config_heating_availability(
+                    config,
+                    now_heating="heating" in new_avail,
+                    prev_avail=prev_avail,
+                    allow_heating_refresh=allow_heating_refresh,
+                )
             for res in newly_added:
                 self._trigger_immediate_wake(res)
             return
@@ -846,6 +927,57 @@ class TewkeCoordinator(DataUpdateCoordinator[TewkeCoordinatorData]):
             raise UpdateFailed(msg) from err
         return scenes_all
 
+    async def _async_refresh_heating(
+        self,
+        tap: Any,
+        prev_heating: HeatingData | None,
+        config: ConfigData | None,
+    ) -> HeatingData | None:
+        """Fetch `/heating` once and resolve `HA_HEATING` availability."""
+        if not tap_supports_heating(tap):
+            set_heating_enabled(self.hass, self.config_entry, enabled=False)
+            return prev_heating
+        prev_avail_before = self._prev_available_resources
+        (
+            resolved,
+            fresh_heating,
+            had_error,
+        ) = await async_fetch_and_resolve_heating_enabled(tap, config_data=config)
+        if self._is_shutdown:
+            return prev_heating
+        config_disabled_in_flight = (
+            self._prev_available_resources != prev_avail_before
+            and self._prev_available_resources is not None
+            and "heating" not in self._prev_available_resources
+        )
+        if config_disabled_in_flight:
+            return prev_heating
+        snapshot = (
+            copy.copy(fresh_heating) if fresh_heating is not None else prev_heating
+        )
+        if fresh_heating is not None:
+            self._ensure_state("heating").has_data = True
+            if self.data is not None:
+                self.data = {**self.data, "heating": snapshot}
+        if resolved is not None:
+            set_heating_enabled(self.hass, self.config_entry, enabled=resolved)
+        elif (
+            had_error
+            and getattr(
+                getattr(self.config_entry, "runtime_data", None),
+                "heating_enabled",
+                None,
+            )
+            is False
+            and self._prev_available_resources is not None
+            and "heating" in self._prev_available_resources
+        ):
+            self._ensure_state("heating").desired = True
+            self._mark_resource_unhealthy(
+                "heating", error="Transient error fetching /heating on enable"
+            )
+        return snapshot
+
     async def _async_update_data(self) -> TewkeCoordinatorData:
         """Fetch initial or fallback state while tolerating degraded `/scenes`."""
         try:
@@ -873,7 +1005,8 @@ class TewkeCoordinator(DataUpdateCoordinator[TewkeCoordinatorData]):
         prev: dict[str, Any] = dict(self.data) if self.data is not None else {}
 
         try:
-            targets = await _fetch_with_retries(tap.get_targets)
+            raw_targets = await _fetch_with_retries(tap.get_targets)
+            targets = {idx: copy.copy(t) for idx, t in raw_targets.items()}
         except (
             PyTewkeCoapError,
             PyTewkeInvalidResponseError,
@@ -885,7 +1018,8 @@ class TewkeCoordinator(DataUpdateCoordinator[TewkeCoordinatorData]):
             raise UpdateFailed(msg) from err
 
         self._ensure_state("targets").has_data = True
-        scenes_all = await self._resolve_refresh_scenes(tap, prev)
+        raw_scenes_all = await self._resolve_refresh_scenes(tap, prev)
+        scenes_all = {sid: copy.copy(s) for sid, s in raw_scenes_all.items()}
 
         if self.has_resource_data("scenes"):
             configured_scenes = reconcile_authoritative_scenes(
@@ -926,15 +1060,10 @@ class TewkeCoordinator(DataUpdateCoordinator[TewkeCoordinatorData]):
         )
         if config_ok and config is not None:
             self._ensure_state("config").has_data = True
-            self.handle_config_available_resources(config)
+            self.handle_config_available_resources(config, allow_heating_refresh=False)
 
-        heating: HeatingData | None = prev.get("heating")
-        if tap_supports_heating(tap):
-            heating, heating_ok = await _fetch_optional(
-                tap.get_heating, heating, "Heating"
-            )
-            if heating_ok and heating is not None:
-                self._ensure_state("heating").has_data = True
+        self._cancel_heating_refresh_task()
+        heating = await self._async_refresh_heating(tap, prev.get("heating"), config)
 
         self._ensure_legacy_poll_scheduled()
         self.reset_observation_timeout()

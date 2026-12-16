@@ -30,6 +30,7 @@ from pytewke.data import (
     EnergyOverrideData,
     HeatingCommandData,
     HeatingData,
+    HeatingZoneData,
     ObservationStatus,
     ObservationStatusEvent,
     RadarData,
@@ -65,6 +66,7 @@ from custom_components.tewke.coordinator import (
 from custom_components.tewke.data import ResourceHealthState, TewkeData
 from custom_components.tewke.diagnostics import async_get_config_entry_diagnostics
 from custom_components.tewke.heating import (
+    async_fetch_and_resolve_heating_enabled,
     async_handle_heating_command,
     async_push_heating_state,
     async_setup_climate_state_listener,
@@ -2673,6 +2675,1045 @@ class TestPerResourceAvailabilityAndRecovery(unittest.IsolatedAsyncioTestCase):
             submitted = await opt_flow.async_step_init({"Ceiling Fan": 85})
             assert submitted["type"] == "create_entry"
             assert submitted["data"]["default_scene_fan_dimming"] == {"s_fan": 85}
+
+
+class TestHeatingFeatureFlagGating(unittest.IsolatedAsyncioTestCase):
+    """Tests for Option A (4.03 probe) + Option B (heating.enabled / config) gating."""
+
+    @staticmethod
+    def _make_config(available_resources: list[str] | None = None) -> ConfigData:
+        return ConfigData(
+            roomId="r1",
+            roomName="Office",
+            deviceName="Office Tap",
+            hardwareId="dock_123",
+            tewkeOsVersion="2.0.0",
+            availableResources=available_resources,
+        )
+
+    async def test_explicit_heating_enabled_true_and_false_skip_probes(self) -> None:
+        """heating.enabled is evaluated first and skips all POST probes."""
+        tap = MagicMock()
+        tap.resources = {"heating": ResourceInfo(path="/heating", rt="heating")}
+        tap.check_heating_enabled = AsyncMock(side_effect=AssertionError("no probe!"))
+
+        # Stale config omits "heating", but explicit enabled=True wins without probing.
+        tap.get_heating = AsyncMock(
+            return_value=HeatingData(active=False, zones={}, enabled=True)
+        )
+        resolved_on, _, had_err_on = await async_fetch_and_resolve_heating_enabled(
+            tap, config_data=self._make_config(["config"])
+        )
+        assert resolved_on is True
+        assert had_err_on is False
+
+        # Stale config has "heating", but explicit enabled=False wins without probing.
+        tap.get_heating = AsyncMock(
+            return_value=HeatingData(active=False, zones={}, enabled=False)
+        )
+        resolved_off, _, had_err_off = await async_fetch_and_resolve_heating_enabled(
+            tap, config_data=self._make_config(["config", "heating"])
+        )
+        assert resolved_off is False
+        assert had_err_off is False
+        tap.check_heating_enabled.assert_not_called()
+
+    async def test_intermediate_firmware_does_not_trust_config_heating_without_enabled(
+        self,
+    ) -> None:
+        """Intermediate 1.4.0-dev builds omit heating.enabled and must still probe."""
+        tap = MagicMock()
+        tap.resources = {"heating": ResourceInfo(path="/heating", rt="heating")}
+        tap.get_heating = AsyncMock(return_value=HeatingData(active=False, zones={}))
+        tap.check_heating_enabled = AsyncMock(return_value=False)
+
+        resolved, _, had_err = await async_fetch_and_resolve_heating_enabled(
+            tap, config_data=self._make_config(["config", "heating"])
+        )
+        assert resolved is False
+        assert had_err is False
+        tap.check_heating_enabled.assert_awaited_once()
+
+    async def test_config_flow_hides_heating_when_disabled(self) -> None:
+        """Flag-off new and legacy Taps skip the heating step in ConfigFlow."""
+        flow = TewkeConfigFlow()
+        flow.hass = MagicMock()
+        flow._discovered_host = "192.168.1.50"
+        flow._discovered_name = "Living Room Tap"
+        flow._room_name = "Living Room"
+
+        mock_tap = MagicMock()
+        mock_tap.resources = {"heating": ResourceInfo(path="/heating", rt="heating")}
+        mock_tap.get_scenes = AsyncMock(return_value={})
+        mock_tap.get_heating = AsyncMock(
+            return_value=HeatingData(active=False, zones={}, enabled=False)
+        )
+        mock_tap.check_heating_enabled = AsyncMock(
+            side_effect=AssertionError("must not probe when enabled=False")
+        )
+        mock_tap.close = AsyncMock()
+        flow._tap = mock_tap
+
+        # Explicit enabled=False skips heating step straight to confirmation.
+        res = await flow.async_step_confirm_control_types()
+        assert res["type"] == "form"
+        assert res["step_id"] == "confirmation"
+        mock_tap.check_heating_enabled.assert_not_called()
+
+        # Legacy prod Tap (enabled=None, probe returns False on 4.03) skips heating.
+        legacy_flow = TewkeConfigFlow()
+        legacy_flow.hass = MagicMock()
+        legacy_flow._discovered_host = "192.168.1.51"
+        legacy_flow._discovered_name = "Hall Tap"
+        legacy_flow._room_name = "Hall"
+        legacy_tap = MagicMock()
+        legacy_tap.resources = {"heating": ResourceInfo(path="/heating", rt="heating")}
+        legacy_tap.get_scenes = AsyncMock(return_value={})
+        legacy_tap.get_heating = AsyncMock(
+            return_value=HeatingData(active=False, zones={})
+        )
+        legacy_tap.check_heating_enabled = AsyncMock(return_value=False)
+        legacy_tap.close = AsyncMock()
+        legacy_flow._tap = legacy_tap
+
+        res_legacy = await legacy_flow.async_step_confirm_control_types()
+        assert res_legacy["type"] == "form"
+        assert res_legacy["step_id"] == "confirmation"
+        legacy_tap.check_heating_enabled.assert_awaited_once()
+
+    async def test_options_flow_hides_heating_and_rechecks_on_reopen(self) -> None:
+        """OptionsFlow hides heating when disabled and picks up enablement on reopen."""
+        legacy_tap = MagicMock()
+        legacy_tap.resources = {"heating": ResourceInfo(path="/heating", rt="heating")}
+        legacy_tap.get_heating = AsyncMock(
+            return_value=HeatingData(active=False, zones={})
+        )
+        legacy_tap.check_heating_enabled = AsyncMock(return_value=False)
+
+        entry = _make_mock_entry(scene_control_types={"s1": "light"})
+        coordinator = MagicMock()
+        coordinator.data = {"scenes": {}, "config": None}
+        entry.runtime_data = TewkeData(
+            host="192.168.1.51",
+            tap=legacy_tap,
+            coordinator=coordinator,
+            scene_control_types={"s1": "light"},
+        )
+        opt_flow = TewkeOptionsFlow()
+        opt_flow.hass = MagicMock()
+        with patch.object(
+            TewkeOptionsFlow,
+            "config_entry",
+            new_callable=unittest.mock.PropertyMock,
+            return_value=entry,
+        ):
+            opt_res = await opt_flow.async_step_init()
+            assert opt_res["type"] == "abort"
+            assert opt_res["reason"] == "no_fan_scenes"
+            assert entry.runtime_data.heating_enabled is False
+
+            # Flipping HA_HEATING on later is picked up when reopening OptionsFlow.
+            legacy_tap.get_heating = AsyncMock(
+                return_value=HeatingData(active=False, zones={}, enabled=True)
+            )
+            legacy_tap.check_heating_enabled = AsyncMock(
+                side_effect=AssertionError("must not probe when enabled=True")
+            )
+            opt_flow_reopen = TewkeOptionsFlow()
+            opt_flow_reopen.hass = MagicMock()
+            opt_res2 = await opt_flow_reopen.async_step_init()
+            assert opt_res2["type"] == "form"
+            assert entry.runtime_data.heating_enabled is True
+            legacy_tap.check_heating_enabled.assert_not_called()
+
+    async def test_options_flow_preserves_prior_enablement_on_transient_error(
+        self,
+    ) -> None:
+        """Transient timeout runs one GET, preserves state, and never poisons."""
+        entry = _make_mock_entry(scene_control_types={"s1": "light"})
+        entry.data[CONF_CLIMATE_ENTITIES] = ["climate.living_room"]
+        mock_tap = MagicMock()
+        mock_tap.resources = {"heating": ResourceInfo(path="/heating", rt="heating")}
+        mock_tap.get_heating = AsyncMock(side_effect=TimeoutError("timeout"))
+        mock_tap.check_heating_enabled = AsyncMock(side_effect=TimeoutError("timeout"))
+        coordinator = MagicMock()
+        coordinator.data = {"scenes": {}, "config": None}
+        entry.runtime_data = TewkeData(
+            host="192.168.1.50",
+            tap=mock_tap,
+            coordinator=coordinator,
+            scene_control_types={"s1": "light"},
+            heating_enabled=True,
+        )
+        opt_flow = TewkeOptionsFlow()
+        opt_flow.hass = MagicMock()
+        with patch.object(
+            TewkeOptionsFlow,
+            "config_entry",
+            new_callable=unittest.mock.PropertyMock,
+            return_value=entry,
+        ):
+            form = await opt_flow.async_step_init()
+            assert form["type"] == "form"
+            assert entry.runtime_data.heating_enabled is True
+            mock_tap.get_heating.assert_awaited_once()
+            mock_tap.check_heating_enabled.assert_not_called()
+
+        # When prior_enabled is None with no climate entities, timeout must not poison.
+        entry2 = _make_mock_entry(scene_control_types={"s1": "light"})
+        mock_tap.get_heating.reset_mock()
+        entry2.runtime_data = TewkeData(
+            host="192.168.1.50",
+            tap=mock_tap,
+            coordinator=coordinator,
+            scene_control_types={"s1": "light"},
+            heating_enabled=None,
+        )
+        opt_flow2 = TewkeOptionsFlow()
+        opt_flow2.hass = MagicMock()
+        with patch.object(
+            TewkeOptionsFlow,
+            "config_entry",
+            new_callable=unittest.mock.PropertyMock,
+            return_value=entry2,
+        ):
+            res2 = await opt_flow2.async_step_init()
+            assert res2["type"] == "abort"
+            assert res2["reason"] == "no_fan_scenes"
+            assert entry2.runtime_data.heating_enabled is None
+            mock_tap.get_heating.assert_awaited_once()
+            mock_tap.check_heating_enabled.assert_not_called()
+
+    async def test_options_flow_with_fan_scene_omits_climate_fields_when_disabled(
+        self,
+    ) -> None:
+        """OptionsFlow with fan scenes and disabled heating renders fan speeds only."""
+        tap = MagicMock()
+        tap.wall_dock_id = "dock_123"
+        tap.resources = {"heating": ResourceInfo(path="/heating", rt="heating")}
+        tap.get_heating = AsyncMock(
+            return_value=HeatingData(active=False, zones={}, enabled=False)
+        )
+        tap.check_heating_enabled = AsyncMock(side_effect=AssertionError("no probe"))
+        fan_scene = Scene(id="s_fan", name="Ceiling Fan", isActive=False, brightness=50)
+        entry = _make_mock_entry(scene_control_types={"s_fan": "fan"})
+        coordinator = MagicMock()
+        coordinator.data = {"scenes": {"s_fan": fan_scene}, "config": None}
+        entry.runtime_data = TewkeData(
+            host="192.168.1.50",
+            tap=tap,
+            coordinator=coordinator,
+            scene_control_types={"s_fan": "fan"},
+        )
+        opt_flow = TewkeOptionsFlow()
+        opt_flow.hass = MagicMock()
+        with patch.object(
+            TewkeOptionsFlow,
+            "config_entry",
+            new_callable=unittest.mock.PropertyMock,
+            return_value=entry,
+        ):
+            form = await opt_flow.async_step_init()
+            assert form["type"] == "form"
+            schema_keys = {str(k) for k in form["data_schema"].schema}
+            assert "Ceiling Fan" in schema_keys
+            assert CONF_CLIMATE_ENTITIES not in schema_keys
+            assert CONF_PRIMARY_CLIMATE_ENTITY not in schema_keys
+            assert entry.runtime_data.heating_enabled is False
+            tap.check_heating_enabled.assert_not_called()
+
+    async def test_refresh_heating_guards_stale_prev_and_get_403_and_recovery_push(
+        self,
+    ) -> None:
+        """Coordinator refresh avoids stale probes, handles 4.03, and gates pushes."""
+        hass = MagicMock()
+        hass.async_create_task = MagicMock(side_effect=lambda coro: coro.close())
+        entry = _make_mock_entry(scene_control_types={"s1": "light"})
+        entry.data[CONF_CLIMATE_ENTITIES] = ["climate.living_room"]
+        unsub_mock = MagicMock()
+
+        tap = MagicMock(
+            wall_dock_id="dock_123",
+            resources={
+                "config": ResourceInfo(path="/config", rt="config", obs=True),
+                "heating": ResourceInfo(path="/heating", rt="heating", obs=True),
+            },
+            get_heating=AsyncMock(side_effect=TimeoutError("timeout")),
+            check_heating_enabled=AsyncMock(side_effect=AssertionError("no probe")),
+        )
+        with patch("homeassistant.helpers.frame.report_usage"):
+            coordinator = TewkeCoordinator(hass=hass, logger=MagicMock(), name=DOMAIN)
+        coordinator.config_entry = entry
+        coordinator.data = {"scenes": {}, "heating": None}
+        entry.runtime_data = TewkeData(
+            host="192.168.1.50",
+            tap=tap,
+            coordinator=coordinator,
+            scene_control_types={"s1": "light"},
+            heating_enabled=False,
+            climate_unsub=unsub_mock,
+        )
+
+        # Failed GET with stale prev_heating(enabled=True) must NOT flip heating_enabled
+        # back to True or invoke check_heating_enabled.
+        stale_prev = HeatingData(active=False, zones={}, enabled=True)
+        out = await coordinator._async_refresh_heating(
+            tap, stale_prev, self._make_config(["config"])
+        )
+        assert out is stale_prev
+        assert entry.runtime_data.heating_enabled is False
+        tap.get_heating.assert_awaited_once()
+        tap.check_heating_enabled.assert_not_called()
+
+        # GET /heating 4.03 marks heating disabled and cancels climate_unsub.
+        entry.runtime_data.heating_enabled = True
+        entry.runtime_data.climate_unsub = unsub_mock
+        tap.get_heating = AsyncMock(
+            side_effect=PyTewkeCoapError("4.03 Forbidden", coapCode.FORBIDDEN)
+        )
+        await coordinator._async_refresh_heating(tap, stale_prev, None)
+        assert entry.runtime_data.heating_enabled is False
+        unsub_mock.assert_called_once()
+
+        # _on_resource_recovered("heating") skips push while heating_enabled is False.
+        hass.async_create_task.reset_mock()
+        coordinator._on_resource_recovered(
+            "heating", was_unhealthy=True, prev_attempts=1
+        )
+        hass.async_create_task.assert_not_called()
+
+        # Command-only HeatingData(active=True, zones={}) resolves True with zero probe.
+        cmd_only = HeatingData(
+            active=True,
+            zones={},
+            command=HeatingCommandData(
+                zone_id="climate.living_room", target_temperature=21.5
+            ),
+        )
+        tap.get_heating = AsyncMock(return_value=cmd_only)
+        resolved_cmd, _, had_err_cmd = await async_fetch_and_resolve_heating_enabled(
+            tap
+        )
+        assert resolved_cmd is True
+        assert had_err_cmd is False
+        tap.check_heating_enabled.assert_not_called()
+
+    async def test_listener_guards_shutdown_and_cold_boot_and_observe_enabled(
+        self,
+    ) -> None:
+        """Unload/cold-boot never leak listeners; Observe /heating applies enabled."""
+        hass = MagicMock()
+        hass.async_create_task = MagicMock(side_effect=lambda coro: coro.close())
+        entry = _make_mock_entry(scene_control_types={"s1": "light"})
+        entry.data[CONF_CLIMATE_ENTITIES] = ["climate.living_room"]
+        captured: dict[str, object] = {}
+
+        tap = MagicMock(
+            wall_dock_id="dock_123",
+            resources={
+                "config": ResourceInfo(path="/config", rt="config", obs=True),
+                "heating": ResourceInfo(path="/heating", rt="heating", obs=True),
+            },
+            desired_observations=frozenset({"config", "heating"}),
+            active_observations=frozenset({"config", "heating"}),
+            close_observations=AsyncMock(),
+            observe=AsyncMock(side_effect=lambda **kw: captured.update(kw)),
+        )
+        with patch("homeassistant.helpers.frame.report_usage"):
+            coordinator = TewkeCoordinator(hass=hass, logger=MagicMock(), name=DOMAIN)
+        coordinator.config_entry = entry
+        coordinator.data = None
+        entry.runtime_data = TewkeData(
+            host="192.168.1.50",
+            tap=tap,
+            coordinator=coordinator,
+            scene_control_types={"s1": "light"},
+            heating_enabled=False,
+        )
+
+        # Cold boot (data is None): /config adding heating updates flag but does not
+        # attach listener or clear Tap zones prematurely.
+        coordinator.handle_config_available_resources(self._make_config(["config"]))
+        with patch(
+            "custom_components.tewke.heating.async_track_state_change_event"
+        ) as track_mock:
+            coordinator.handle_config_available_resources(
+                self._make_config(["config", "heating"])
+            )
+            assert entry.runtime_data.heating_enabled is True
+            track_mock.assert_not_called()
+
+        # After shutdown (_is_shutdown=True), /config adding heating must not attach.
+        coordinator.data = {"scenes": {}, "heating": None}
+        entry.runtime_data.heating_enabled = False
+        coordinator._is_shutdown = True
+        coordinator.handle_config_available_resources(self._make_config(["config"]))
+        with patch(
+            "custom_components.tewke.heating.async_track_state_change_event"
+        ) as track_mock:
+            coordinator.handle_config_available_resources(
+                self._make_config(["config", "heating"])
+            )
+            track_mock.assert_not_called()
+
+        # async_setup_observe suppresses initial heating push when disabled, and
+        # _on_heating_update applies explicit enabled=True and preserves it on commands.
+        coordinator._is_shutdown = False
+        entry.runtime_data.heating_enabled = False
+        hass.async_create_task.reset_mock()
+        await async_setup_observe(coordinator, hass, entry)
+        hass.async_create_task.assert_not_called()
+
+        heating_cb = captured["heating_callback"]
+        assert callable(heating_cb)
+        unsub_mock = MagicMock()
+        with patch(
+            "custom_components.tewke.heating.async_track_state_change_event",
+            return_value=unsub_mock,
+        ) as track_mock:
+            heating_cb(HeatingData(active=False, zones={}, enabled=True))
+            assert entry.runtime_data.heating_enabled is True
+            track_mock.assert_called_once()
+
+        # Command-only observe preserves enabled=True from prior coordinator snapshot.
+        heating_cb(
+            HeatingData(
+                active=True,
+                zones={},
+                command=HeatingCommandData(
+                    zone_id="climate.living_room", target_temperature=22.0
+                ),
+            )
+        )
+        assert coordinator.data["heating"].enabled is True
+
+        # Observe reporting enabled=False cancels the climate listener.
+        heating_cb(HeatingData(active=False, zones={}, enabled=False))
+        assert entry.runtime_data.heating_enabled is False
+        unsub_mock.assert_called_once()
+
+    async def test_reenable_commits_fresh_heating_before_adoption(
+        self,
+    ) -> None:
+        """OptionsFlow and Observe adopt active zones before enabling listener."""
+        hass = MagicMock()
+        created_coros: list[object] = []
+
+        def _capture_task(coro: object) -> MagicMock:
+            created_coros.append(coro)
+            return MagicMock()
+
+        hass.async_create_task = MagicMock(side_effect=_capture_task)
+        hass.states.get = MagicMock(
+            return_value=SimpleNamespace(
+                state="heat",
+                attributes={
+                    "friendly_name": "Living Room",
+                    "current_temperature": 20.0,
+                    "temperature": 21.0,
+                    "hvac_modes": ["heat", "off"],
+                    "supported_features": ClimateEntityFeature.TARGET_TEMPERATURE,
+                },
+            )
+        )
+        hass.config_entries.async_update_entry = MagicMock()
+        hass.config.units.temperature_unit = UnitOfTemperature.CELSIUS
+
+        zone = HeatingZoneData(
+            id="climate.living_room",
+            name="Living Room",
+            currentTemperature=20.0,
+            targetTemperature=21.0,
+            systemMode="heat",
+        )
+        active_heating = HeatingData(
+            active=True, zones={"climate.living_room": zone}, enabled=True
+        )
+        entry = _make_mock_entry(scene_control_types={"s1": "light"})
+        tap = MagicMock(
+            wall_dock_id="dock_123",
+            resources={
+                "heating": ResourceInfo(path="/heating", rt="heating", obs=True)
+            },
+            get_heating=AsyncMock(return_value=active_heating),
+            clear_heating=AsyncMock(),
+            set_heating=AsyncMock(return_value=active_heating),
+            close_observations=AsyncMock(),
+        )
+        with patch("homeassistant.helpers.frame.report_usage"):
+            coordinator = TewkeCoordinator(hass=hass, logger=MagicMock(), name=DOMAIN)
+        coordinator.config_entry = entry
+        coordinator.data = {
+            "scenes": {},
+            "heating": HeatingData(active=False, zones={}),
+        }
+        entry.runtime_data = TewkeData(
+            host="192.168.1.50",
+            tap=tap,
+            coordinator=coordinator,
+            scene_control_types={"s1": "light"},
+            heating_enabled=False,
+        )
+
+        # 1. OptionsFlow False -> True commits fresh_heating BEFORE listener adoption.
+        opt_flow = TewkeOptionsFlow()
+        opt_flow.hass = hass
+        with (
+            patch.object(
+                TewkeOptionsFlow,
+                "config_entry",
+                new_callable=unittest.mock.PropertyMock,
+                return_value=entry,
+            ),
+            patch(
+                "custom_components.tewke.heating.async_track_state_change_event",
+                return_value=MagicMock(),
+            ) as track_mock,
+        ):
+            form = await opt_flow.async_step_init()
+            assert form["type"] == "form"
+            assert entry.runtime_data.heating_enabled is True
+            assert coordinator.data["heating"].zones == {"climate.living_room": zone}
+            track_mock.assert_called_once()
+
+        for coro in created_coros:
+            await coro  # type: ignore[misc]
+        tap.clear_heating.assert_not_called()
+        tap.set_heating.assert_awaited_once()
+
+        # 2. Observe /heating False -> True commits merged_data before adoption.
+        created_coros.clear()
+        entry.data.pop(CONF_CLIMATE_ENTITIES, None)
+        entry.options = {}
+        entry.runtime_data.initial_heating_sync_done = False
+        entry.runtime_data.heating_enabled = False
+        coordinator.data = {
+            "scenes": {},
+            "heating": HeatingData(active=False, zones={}),
+        }
+        captured: dict[str, object] = {}
+        tap.desired_observations = frozenset({"heating"})
+        tap.active_observations = frozenset({"heating"})
+        tap.observe = AsyncMock(side_effect=lambda **kw: captured.update(kw))
+        await async_setup_observe(coordinator, hass, entry)
+        heating_cb = captured["heating_callback"]
+        assert callable(heating_cb)
+        with patch(
+            "custom_components.tewke.heating.async_track_state_change_event",
+            return_value=MagicMock(),
+        ) as track_mock:
+            heating_cb(active_heating)
+            track_mock.assert_called_once()
+        for coro in created_coros:
+            await coro  # type: ignore[misc]
+        tap.clear_heating.assert_not_called()
+
+    async def test_config_and_refresh_reenable_adopt_active_zones_without_clearing(
+        self,
+    ) -> None:
+        """/config and _async_refresh_heating False->True adopt zones safely."""
+        hass = MagicMock()
+        created_coros: list[object] = []
+        hass.async_create_task = MagicMock(
+            side_effect=lambda coro: (created_coros.append(coro), MagicMock())[1]
+        )
+        hass.states.get = MagicMock(
+            return_value=SimpleNamespace(
+                state="heat",
+                attributes={
+                    "friendly_name": "Living Room",
+                    "current_temperature": 20.0,
+                    "temperature": 21.0,
+                    "hvac_modes": ["heat", "off"],
+                    "supported_features": ClimateEntityFeature.TARGET_TEMPERATURE,
+                },
+            )
+        )
+        hass.config_entries.async_update_entry = MagicMock()
+        hass.config.units.temperature_unit = UnitOfTemperature.CELSIUS
+
+        zone = HeatingZoneData(
+            id="climate.living_room",
+            name="Living Room",
+            currentTemperature=20.0,
+            targetTemperature=21.0,
+            systemMode="heat",
+        )
+        active_heating = HeatingData(
+            active=True, zones={"climate.living_room": zone}, enabled=True
+        )
+        entry = _make_mock_entry(scene_control_types={"s1": "light"})
+        tap = MagicMock(
+            wall_dock_id="dock_123",
+            resources={
+                "heating": ResourceInfo(path="/heating", rt="heating", obs=True)
+            },
+            get_heating=AsyncMock(return_value=active_heating),
+            clear_heating=AsyncMock(),
+            set_heating=AsyncMock(return_value=active_heating),
+        )
+        with patch("homeassistant.helpers.frame.report_usage"):
+            coordinator = TewkeCoordinator(hass=hass, logger=MagicMock(), name=DOMAIN)
+        coordinator.config_entry = entry
+        coordinator.data = {
+            "scenes": {},
+            "heating": HeatingData(active=False, zones={}),
+        }
+        coordinator._prev_available_resources = frozenset({"config"})
+        entry.runtime_data = TewkeData(
+            host="192.168.1.50",
+            tap=tap,
+            coordinator=coordinator,
+            scene_control_types={"s1": "light"},
+            heating_enabled=False,
+        )
+
+        # 1. /config False -> True refreshes /heating first and adopts active zones.
+        with patch(
+            "custom_components.tewke.heating.async_track_state_change_event",
+            return_value=MagicMock(),
+        ) as track_mock:
+            coordinator.handle_config_available_resources(
+                self._make_config(["config", "heating"])
+            )
+            assert len(created_coros) == 1
+            await created_coros.pop(0)  # type: ignore[misc]
+            assert entry.runtime_data.heating_enabled is True
+            assert coordinator.data["heating"].zones == {"climate.living_room": zone}
+            track_mock.assert_called_once()
+        for coro in created_coros:
+            await coro  # type: ignore[misc]
+        tap.clear_heating.assert_not_called()
+
+        # 2. _async_refresh_heating False -> True commits snapshot before adoption.
+        created_coros.clear()
+        entry.data.pop(CONF_CLIMATE_ENTITIES, None)
+        entry.options = {}
+        entry.runtime_data.initial_heating_sync_done = False
+        entry.runtime_data.heating_enabled = False
+        coordinator.data = {
+            "scenes": {},
+            "heating": HeatingData(active=False, zones={}),
+        }
+        with patch(
+            "custom_components.tewke.heating.async_track_state_change_event",
+            return_value=MagicMock(),
+        ) as track_mock:
+            await coordinator._async_refresh_heating(
+                tap,
+                coordinator.data["heating"],
+                self._make_config(["config", "heating"]),
+            )
+            assert entry.runtime_data.heating_enabled is True
+            track_mock.assert_called_once()
+        for coro in created_coros:
+            await coro  # type: ignore[misc]
+        tap.clear_heating.assert_not_called()
+
+    async def test_config_flow_transient_heating_timeout_fresh_vs_reconfigure(
+        self,
+    ) -> None:
+        """Timeout runs one GET, skips heating on fresh flow, keeps on reconfigure."""
+        tap = MagicMock(
+            resources={"heating": ResourceInfo(path="/heating", rt="heating")},
+            get_scenes=AsyncMock(return_value={}),
+            get_heating=AsyncMock(side_effect=TimeoutError("timeout")),
+            check_heating_enabled=AsyncMock(side_effect=AssertionError("no probe")),
+            close=AsyncMock(),
+        )
+
+        # Fresh onboarding: transient timeout runs 1 GET, 0 POST, skips heating step.
+        fresh_flow = TewkeConfigFlow()
+        fresh_flow.hass = MagicMock()
+        fresh_flow._discovered_host = "192.168.1.50"
+        fresh_flow._discovered_name = "Office Tap"
+        fresh_flow._room_name = "Office"
+        fresh_flow._tap = tap
+        res_fresh = await fresh_flow.async_step_confirm_control_types()
+        assert res_fresh["type"] == "form"
+        assert res_fresh["step_id"] == "confirmation"
+        tap.get_heating.assert_awaited_once()
+        tap.check_heating_enabled.assert_not_called()
+
+        # Reconfigure with existing climate entities retains heating step on timeout.
+        tap.get_heating.reset_mock()
+        entry = _make_mock_entry()
+        entry.data[CONF_CLIMATE_ENTITIES] = ["climate.living_room"]
+        reconfig_flow = TewkeConfigFlow()
+        reconfig_flow.hass = MagicMock()
+        reconfig_flow.context = {
+            "source": SOURCE_RECONFIGURE,
+            "entry_id": entry.entry_id,
+        }
+        reconfig_flow._get_reconfigure_entry = MagicMock(return_value=entry)
+        reconfig_flow._tap = tap
+        res_reconfig = await reconfig_flow.async_step_reconfigure()
+        assert res_reconfig["type"] == "form"
+        assert res_reconfig["step_id"] == "heating"
+        tap.get_heating.assert_awaited_once()
+        tap.check_heating_enabled.assert_not_called()
+
+    async def test_config_heating_refresh_task_flaps_preserve_handle(
+        self,
+    ) -> None:
+        """Rapid /config on->off->on flaps do not clobber the newer task handle."""
+        hass = MagicMock()
+        hass.async_create_task = asyncio.create_task
+        entry = _make_mock_entry(scene_control_types={"s1": "light"})
+        t1_started, t2_started, t2_release = (
+            asyncio.Event(),
+            asyncio.Event(),
+            asyncio.Event(),
+        )
+        call_num = 0
+
+        async def _staged_get_heating() -> HeatingData:
+            nonlocal call_num
+            call_num += 1
+            if call_num == 1:
+                t1_started.set()
+                await asyncio.Event().wait()
+            if call_num == 2:
+                t2_started.set()
+                await t2_release.wait()
+            return HeatingData(active=False, zones={}, enabled=True)
+
+        tap = MagicMock(
+            wall_dock_id="dock_123",
+            resources={
+                "heating": ResourceInfo(path="/heating", rt="heating", obs=True)
+            },
+            get_heating=AsyncMock(side_effect=_staged_get_heating),
+            clear_heating=AsyncMock(),
+        )
+        with patch("homeassistant.helpers.frame.report_usage"):
+            coordinator = TewkeCoordinator(hass=hass, logger=MagicMock(), name=DOMAIN)
+        coordinator.config_entry = entry
+        stale_data = HeatingData(active=False, zones={}, enabled=False)
+        coordinator.data = {"scenes": {}, "heating": stale_data}
+        coordinator._prev_available_resources = frozenset({"config"})
+        entry.runtime_data = TewkeData(
+            host="192.168.1.50",
+            tap=tap,
+            coordinator=coordinator,
+            scene_control_types={"s1": "light"},
+            heating_enabled=False,
+        )
+
+        # Rapid on -> off -> on: task1 unwind does NOT clobber task2's handle.
+        coordinator.handle_config_available_resources(
+            self._make_config(["config", "heating"])
+        )
+        task1 = coordinator._heating_refresh_task
+        assert task1 is not None
+        await t1_started.wait()
+        coordinator.handle_config_available_resources(self._make_config(["config"]))
+        coordinator.handle_config_available_resources(
+            self._make_config(["config", "heating"])
+        )
+        task2 = coordinator._heating_refresh_task
+        assert task2 is not None
+        assert task2 is not task1
+        await t2_started.wait()
+        await asyncio.gather(task1, return_exceptions=True)
+        assert coordinator._heating_refresh_task is task2
+        t2_release.set()
+        await task2
+        assert coordinator._heating_refresh_task is None
+        assert entry.runtime_data.heating_enabled is True
+        await asyncio.sleep(0)
+
+    async def test_heating_refresh_aborts_on_in_flight_disable_or_shutdown(
+        self,
+    ) -> None:
+        """In-flight /config disable and shutdown abort without mutating state."""
+        hass = MagicMock()
+        hass.async_create_task = asyncio.create_task
+        entry = _make_mock_entry(scene_control_types={"s1": "light"})
+        stale_data = HeatingData(active=False, zones={}, enabled=False)
+        for trigger in ("config_disable", "shutdown"):
+            started, release = asyncio.Event(), asyncio.Event()
+
+            async def _blocked(
+                ev_s: asyncio.Event = started, ev_r: asyncio.Event = release
+            ) -> HeatingData:
+                ev_s.set()
+                await ev_r.wait()
+                return HeatingData(active=False, zones={}, enabled=True)
+
+            tap = MagicMock(
+                wall_dock_id="dock_123",
+                resources={
+                    "heating": ResourceInfo(path="/heating", rt="heating", obs=True)
+                },
+                get_heating=AsyncMock(side_effect=_blocked),
+                clear_heating=AsyncMock(),
+            )
+            with patch("homeassistant.helpers.frame.report_usage"):
+                coordinator = TewkeCoordinator(
+                    hass=hass, logger=MagicMock(), name=DOMAIN
+                )
+            coordinator.config_entry = entry
+            coordinator.data = {"scenes": {}, "heating": stale_data}
+            coordinator._prev_available_resources = frozenset({"config", "heating"})
+            entry.runtime_data = TewkeData(
+                host="192.168.1.50",
+                tap=tap,
+                coordinator=coordinator,
+                scene_control_types={"s1": "light"},
+                heating_enabled=False,
+            )
+            bg = asyncio.create_task(
+                coordinator._async_refresh_heating(tap, stale_data, None)
+            )
+            await started.wait()
+            if trigger == "config_disable":
+                coordinator.handle_config_available_resources(
+                    self._make_config(["config"])
+                )
+            else:
+                coordinator.cancel_observation_timeout()
+            release.set()
+            await bg
+            assert entry.runtime_data.heating_enabled is False
+            assert coordinator.data["heating"] is stale_data
+
+    async def test_update_data_single_get_and_config_enable_transient_retry(
+        self,
+    ) -> None:
+        """_async_update_data runs 1 GET; transient /config enable error retries."""
+        hass = MagicMock()
+        hass.async_create_task = asyncio.create_task
+        entry = _make_mock_entry(scene_control_types={"s1": "light"})
+        tap = MagicMock(
+            wall_dock_id="dock_123",
+            resources={
+                name: ResourceInfo(path=f"/{name}", rt=name, obs=True)
+                for name in ("scenes", "targets", "config", "heating")
+            },
+            desired_observations=frozenset({"scenes", "targets", "config", "heating"}),
+            active_observations=frozenset({"scenes", "targets", "config", "heating"}),
+            close_observations=AsyncMock(),
+            observe=AsyncMock(),
+            get_targets=AsyncMock(return_value={}),
+            get_scenes=AsyncMock(return_value={}),
+            get_sensors=AsyncMock(return_value=None),
+            get_radar=AsyncMock(return_value=None),
+            get_energy=AsyncMock(return_value=None),
+            get_energy_override=AsyncMock(return_value=None),
+            get_config=AsyncMock(return_value=self._make_config(["config", "heating"])),
+            get_heating=AsyncMock(
+                return_value=HeatingData(active=False, zones={}, enabled=True)
+            ),
+            clear_heating=AsyncMock(),
+        )
+        with patch("homeassistant.helpers.frame.report_usage"):
+            coordinator = TewkeCoordinator(hass=hass, logger=MagicMock(), name=DOMAIN)
+        coordinator.config_entry = entry
+        coordinator.data = {
+            "scenes": {},
+            "heating": HeatingData(active=False, zones={}),
+        }
+        coordinator._prev_available_resources = frozenset({"config"})
+        coordinator.last_update_success = False
+        entry.runtime_data = TewkeData(
+            host="192.168.1.50",
+            tap=tap,
+            coordinator=coordinator,
+            scene_control_types={"s1": "light"},
+            heating_enabled=False,
+        )
+
+        # 1. _async_update_data with self.data != None runs exactly ONE GET /heating.
+        with patch("custom_components.tewke.util.ir.async_delete_issue"):
+            await coordinator._async_update_data()
+        tap.get_heating.assert_awaited_once()
+        assert coordinator._heating_refresh_task is None
+        assert entry.runtime_data.heating_enabled is True
+
+        # 2. Transient GET failure in _async_enable_heating_from_config schedules retry.
+        tap.get_heating = AsyncMock(side_effect=TimeoutError("timeout"))
+        entry.runtime_data.heating_enabled = False
+        coordinator._prev_available_resources = frozenset({"config"})
+        coordinator._call_later_fn = MagicMock(return_value=MagicMock())  # type: ignore[method-assign]
+        coordinator.handle_config_available_resources(
+            self._make_config(["config", "heating"])
+        )
+        retry_task = coordinator._heating_refresh_task
+        assert retry_task is not None
+        await retry_task
+        heating_health = entry.runtime_data.resource_health.get("heating")
+        assert heating_health is not None
+        assert heating_health.desired is True
+        assert heating_health.active is False
+        assert heating_health.next_retry_at is not None
+
+        # 3. Transient GET failure inside _async_update_data also schedules retry.
+        entry.runtime_data.resource_health.clear()
+        entry.runtime_data.heating_enabled = False
+        coordinator._prev_available_resources = frozenset({"config"})
+        coordinator.last_update_success = False
+        with patch("custom_components.tewke.util.ir.async_delete_issue"):
+            await coordinator._async_update_data()
+        upd_health = entry.runtime_data.resource_health.get("heating")
+        assert upd_health is not None
+        assert upd_health.desired is True
+        assert upd_health.active is False
+        assert upd_health.next_retry_at is not None
+
+    async def test_push_heating_403_silently_marks_disabled_and_config_flips_listener(
+        self,
+    ) -> None:
+        """4.03 sets heating_enabled=False silently; /config toggles listener."""
+        hass = MagicMock()
+        hass.async_create_task = MagicMock(side_effect=lambda coro: coro.close())
+        entry = _make_mock_entry(scene_control_types={"s1": "light"})
+        entry.data[CONF_CLIMATE_ENTITIES] = ["climate.living_room"]
+
+        mock_tap = MagicMock()
+        mock_tap.wall_dock_id = "dock_123"
+        mock_tap.resources = {
+            "config": ResourceInfo(path="/config", rt="config", obs=True),
+            "heating": ResourceInfo(path="/heating", rt="heating", obs=True),
+        }
+        mock_tap.set_heating = AsyncMock(
+            side_effect=PyTewkeCoapError("4.03 Forbidden", coapCode.FORBIDDEN)
+        )
+        with patch("homeassistant.helpers.frame.report_usage"):
+            coordinator = TewkeCoordinator(hass=hass, logger=MagicMock(), name=DOMAIN)
+        coordinator.config_entry = entry
+        coordinator.data = {"scenes": {}, "heating": None}
+        unsub_push = MagicMock()
+        entry.runtime_data = TewkeData(
+            host="192.168.1.50",
+            tap=mock_tap,
+            coordinator=coordinator,
+            scene_control_types={"s1": "light"},
+            heating_enabled=True,
+            climate_unsub=unsub_push,
+        )
+
+        # 4.03 on push marks heating_enabled=False at DEBUG and cancels climate_unsub.
+        with self.assertNoLogs("custom_components.tewke", level="WARNING"):
+            result = await async_push_heating_state(hass, entry)
+        assert result is None
+        assert entry.runtime_data.heating_enabled is False
+        unsub_push.assert_called_once()
+
+        # Subsequent setup listener is a no-op while heating_enabled is False.
+        with patch(
+            "custom_components.tewke.heating.async_track_state_change_event"
+        ) as track_mock:
+            async_setup_climate_state_listener(hass, entry)
+            track_mock.assert_not_called()
+
+        # /config omits heating, then newly adds heating -> attaches listener.
+        coordinator.handle_config_available_resources(
+            self._make_config(["config", "targets", "scenes"])
+        )
+        assert entry.runtime_data.heating_enabled is False
+
+        unsub_mock = MagicMock()
+        with patch(
+            "custom_components.tewke.heating.async_track_state_change_event",
+            return_value=unsub_mock,
+        ) as track_mock:
+            coordinator.handle_config_available_resources(
+                self._make_config(["config", "targets", "scenes", "heating"])
+            )
+            assert entry.runtime_data.heating_enabled is True
+            track_mock.assert_called_once()
+
+        # Removing heating from /config cancels the climate listener.
+        coordinator.handle_config_available_resources(
+            self._make_config(["config", "targets", "scenes"])
+        )
+        assert entry.runtime_data.heating_enabled is False
+        unsub_mock.assert_called_once()
+
+        # Diagnostics includes heating_enabled.
+        diag = await async_get_config_entry_diagnostics(hass, entry)
+        assert diag["heating"]["heating_enabled"] is False
+
+    async def test_inplace_mutated_scene_and_target_pushes_fire_immediately(
+        self,
+    ) -> None:
+        """ENG-4605: in-place pytewke mutations must not suppress coordinator pushes."""
+        hass = MagicMock()
+        hass.async_create_task = MagicMock(side_effect=lambda coro: coro.close())
+        entry = _make_mock_entry(scene_control_types={"s1": "light"})
+        shared_scene = Scene(id="s1", name="Strip Light", isActive=True, brightness=80)
+        shared_target = Target(
+            index=0, name="Desk", isDimmable=True, isOn=True, brightness=80
+        )
+        captured_callbacks: dict[str, object] = {}
+
+        mock_tap = MagicMock(
+            wall_dock_id="dock_123",
+            resources={
+                name: ResourceInfo(path=f"/{name}", rt=name, obs=True)
+                for name in ("scenes", "targets", "config")
+            },
+            desired_observations=frozenset({"scenes", "targets", "config"}),
+            active_observations=frozenset({"scenes", "targets", "config"}),
+            close_observations=AsyncMock(),
+            get_targets=AsyncMock(return_value={0: shared_target}),
+            get_scenes=AsyncMock(return_value={"s1": shared_scene}),
+            get_sensors=AsyncMock(return_value=None),
+            get_radar=AsyncMock(return_value=None),
+            get_energy=AsyncMock(return_value=None),
+            get_energy_override=AsyncMock(return_value=None),
+            get_config=AsyncMock(return_value=self._make_config()),
+            observe=AsyncMock(side_effect=lambda **kw: captured_callbacks.update(kw)),
+        )
+
+        with patch("homeassistant.helpers.frame.report_usage"):
+            coordinator = TewkeCoordinator(hass=hass, logger=MagicMock(), name=DOMAIN)
+        coordinator.config_entry = entry
+        updates: list[object] = []
+
+        def _record_update(data: object) -> None:
+            coordinator.data = data  # type: ignore[assignment]
+            updates.append(data)
+
+        coordinator.async_set_updated_data = MagicMock(side_effect=_record_update)  # type: ignore[method-assign]
+        entry.runtime_data = TewkeData(
+            host="192.168.1.50",
+            tap=mock_tap,
+            coordinator=coordinator,
+            scene_control_types={"s1": "light"},
+        )
+
+        # Initial refresh stores detached snapshots while sharing Scene between dicts.
+        with patch("custom_components.tewke.util.ir.async_delete_issue"):
+            coordinator.data = await coordinator._async_update_data()
+        assert coordinator.data["scenes"]["s1"] is not shared_scene
+        assert coordinator.data["scenes"]["s1"] is coordinator.data["scenes_all"]["s1"]
+        assert coordinator.data["targets"][0] is not shared_target
+
+        # In-place pytewke mutations trigger immediate updates; identical echo skips.
+        scene_cb = captured_callbacks["scene_callback"]
+        target_cb = captured_callbacks["target_callback"]
+        assert callable(scene_cb)
+        assert callable(target_cb)
+        with patch("custom_components.tewke.util.ir.async_delete_issue"):
+            shared_scene.update_state(is_active=False, brightness=80)
+            scene_cb({"s1": shared_scene})
+            assert len(updates) == 1
+            assert coordinator.data["scenes"]["s1"].is_active is False
+
+            shared_scene.update_state(is_active=True, brightness=80)
+            scene_cb({"s1": shared_scene})
+            assert len(updates) == 2
+            assert coordinator.data["scenes"]["s1"].is_active is True
+
+            scene_cb({"s1": shared_scene})
+            assert len(updates) == 2
+
+        shared_target.update_state(brightness=0, is_on=False)
+        target_cb({0: shared_target})
+        assert len(updates) == 3
+        assert coordinator.data["targets"][0].is_on is False
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from typing import TYPE_CHECKING
 
 from homeassistant.const import CONF_NAME
@@ -20,6 +21,7 @@ from .data import ResourceHealthState
 from .heating import (
     async_handle_heating_command,
     async_push_heating_state,
+    set_heating_enabled,
     tap_supports_heating,
 )
 
@@ -178,8 +180,9 @@ def _push_if_changed(
     was_unavailable = coordinator.mark_resource_data_received(key) is True
     if coordinator.data is None:
         return False
-    if coordinator.data.get(key) != value:
-        coordinator.async_set_updated_data({**coordinator.data, key: value})  # type: ignore[arg-type]
+    snapshot = copy.copy(value)
+    if coordinator.data.get(key) != snapshot:
+        coordinator.async_set_updated_data({**coordinator.data, key: snapshot})  # type: ignore[arg-type]
     elif was_unavailable:
         coordinator.async_update_listeners()
     return True
@@ -218,6 +221,24 @@ def _sync_device_metadata(
             device_registry.async_update_device(device.id, sw_version=new_version)
 
 
+def _merge_heating_observe_update(
+    coordinator: TewkeCoordinator,
+    heating_data: HeatingData,
+) -> HeatingData:
+    """Preserve prior zones and `enabled` flag on compact command-only observes."""
+    if heating_data.command is None or heating_data.zones or coordinator.data is None:
+        return heating_data
+    prev_heating = coordinator.data.get("heating")
+    if prev_heating is None:
+        return heating_data
+    updates: dict[str, object] = {}
+    if prev_heating.zones:
+        updates["zones"] = prev_heating.zones
+    if heating_data.enabled is None and prev_heating.enabled is not None:
+        updates["enabled"] = prev_heating.enabled
+    return heating_data.model_copy(update=updates) if updates else heating_data
+
+
 async def async_setup_observe(  # noqa: PLR0915
     coordinator: TewkeCoordinator,
     hass: HomeAssistant,
@@ -238,6 +259,8 @@ async def async_setup_observe(  # noqa: PLR0915
         was_unavailable = coordinator.mark_resource_data_received("scenes") is True
         if coordinator.data is None:
             return
+
+        scenes = {sid: copy.copy(scene) for sid, scene in scenes.items()}
 
         if coordinator.is_resource_authoritative("scenes") is not False:
             configured_scenes = reconcile_authoritative_scenes(hass, entry, scenes)
@@ -269,6 +292,8 @@ async def async_setup_observe(  # noqa: PLR0915
         if coordinator.data is None:
             return
 
+        targets = {idx: copy.copy(target) for idx, target in targets.items()}
+
         if coordinator.data.get("targets") != targets:
             coordinator.async_set_updated_data(
                 {
@@ -299,18 +324,10 @@ async def async_setup_observe(  # noqa: PLR0915
 
     def _on_heating_update(heating_data: HeatingData) -> None:
         """Handle heating updates and commands from the Tewke device."""
-        merged_data = heating_data
-        if (
-            heating_data.command is not None
-            and not heating_data.zones
-            and coordinator.data is not None
-        ):
-            prev_heating = coordinator.data.get("heating")
-            if prev_heating is not None and prev_heating.zones:
-                merged_data = heating_data.model_copy(
-                    update={"zones": prev_heating.zones}
-                )
+        merged_data = _merge_heating_observe_update(coordinator, heating_data)
         _push_if_changed(coordinator, "heating", merged_data)
+        if isinstance(heating_data.enabled, bool):
+            set_heating_enabled(hass, entry, enabled=heating_data.enabled)
         if heating_data.command is not None:
             hass.async_create_task(
                 async_handle_heating_command(hass, entry, heating_data.command)
@@ -373,7 +390,11 @@ async def async_setup_observe(  # noqa: PLR0915
     ):
         _on_scene_update(coordinator.data["scenes_all"])
 
-    if tap_supports_heating(tap) and coordinator.data is not None:
+    if (
+        tap_supports_heating(tap)
+        and getattr(entry.runtime_data, "heating_enabled", None) is not False
+        and coordinator.data is not None
+    ):
         hass.async_create_task(async_push_heating_state(hass, entry))
 
     return True

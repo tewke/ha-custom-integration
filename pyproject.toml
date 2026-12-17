@@ -1,11 +1,11 @@
 [project]
 name = "ha-custom-integration"
-version = "0.3.0rc11"
+version = "0.3.0"
 requires-python = ">=3.14.2"
 dependencies = [
     "colorlog==6.10.1",
     "homeassistant==2026.5.1",
-    "pytewke==0.9.0rc8",
+    "pytewke==0.9.0",
     "voluptuous>=0.15.2",
 ]
 

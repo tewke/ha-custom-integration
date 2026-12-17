@@ -903,7 +903,7 @@ wheels = [
 
 [[package]]
 name = "ha-custom-integration"
-version = "0.3.0rc11"
+version = "0.3.0"
 source = { virtual = "." }
 dependencies = [
     { name = "colorlog" },
@@ -922,7 +922,7 @@ dev = [
 requires-dist = [
     { name = "colorlog", specifier = "==6.10.1" },
     { name = "homeassistant", specifier = "==2026.5.1" },
-    { name = "pytewke", specifier = "==0.9.0rc8" },
+    { name = "pytewke", specifier = "==0.9.0" },
     { name = "voluptuous", specifier = ">=0.15.2" },
 ]
 
@@ -1684,16 +1684,16 @@ sdist = { url = "https://files.pythonhosted.org/packages/08/64/a99f27d3b4347486c
 
 [[package]]
 name = "pytewke"
-version = "0.9.0rc8"
+version = "0.9.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiocoap" },
     { name = "cbor2" },
     { name = "pydantic" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/71/15/15b35ea7846bce9bf6ca826850a51fdbc7eea9c3e896ec69c9388683c4eb/pytewke-0.9.0rc8.tar.gz", hash = "sha256:d2b817e8d55a5d65988f64df4801347799e2d3628f5a7da2e541986abb878d6f", size = 31447941, upload-time = "2026-12-17T09:23:12.853Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/d7/26/cf70bd0c072210f7c60ccc90cd1552ceca7d4109d3b3ccbef32090fe36e2/pytewke-0.9.0.tar.gz", hash = "sha256:ae70ef9438117a88e7797297d875f8271e3c1d34fb30dece426438981225b4a5", size = 31443198, upload-time = "2026-12-17T10:13:57.775Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/01/7b/ec6b72e546f9d6ebc4944197a35bbdcfbfc6ee3eaba1c96326323bf932bb/pytewke-0.9.0rc8-py3-none-any.whl", hash = "sha256:c3668a174ee823618253ae01a25358aff1000068bc8cacd6fbf5884436cb24f5", size = 37420, upload-time = "2026-12-17T09:23:10.883Z" },
+    { url = "https://files.pythonhosted.org/packages/bb/de/f6493a6cb980b1fb1de5a2808aea7390cbf41c52a207d30f3b9dd192ad38/pytewke-0.9.0-py3-none-any.whl", hash = "sha256:051d9e9e2b738210a6eea3a8025909d0595156ac01fa7590c338215eb3fb7eb8", size = 37392, upload-time = "2026-12-17T10:13:55.928Z" },
 ]
 
 [[package]]

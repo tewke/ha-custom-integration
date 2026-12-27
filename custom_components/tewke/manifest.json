@@ -16,7 +16,7 @@
   "requirements": [
     "pytewke==0.9.1"
   ],
-  "version": "0.3.1",
+  "version": "0.3.2",
   "zeroconf": [
     {
       "type": "_tewke-coap._udp.local."

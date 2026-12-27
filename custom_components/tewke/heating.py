@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import math
 import time
@@ -105,10 +106,16 @@ async def _async_fetch_heating_snapshot(
     except PyTewkeCoapError as err:
         if err.response_code == CoapCode.FORBIDDEN:
             return None, True, False
-        LOGGER.debug("Unable to fetch /heating while checking enablement: %s", err)
+        LOGGER.debug(
+            "Unable to fetch /heating while checking enablement: %s",
+            _format_error(err),
+        )
         return None, False, True
-    except BasePyTewkeError, TimeoutError:
-        LOGGER.debug("Unable to fetch /heating while checking enablement")
+    except (BasePyTewkeError, TimeoutError) as err:
+        LOGGER.debug(
+            "Unable to fetch /heating while checking enablement: %s",
+            _format_error(err),
+        )
         return None, False, True
 
 
@@ -131,6 +138,11 @@ def _infer_heating_enabled_from_snapshots(
     return None
 
 
+def _format_error(err: BaseException) -> str:
+    """Return a non-empty human-readable description for an exception."""
+    return str(err) or type(err).__name__
+
+
 async def _async_probe_heating_enabled(
     tap: object,
     heating_data: HeatingData,
@@ -142,7 +154,7 @@ async def _async_probe_heating_enabled(
     try:
         probe_result = await check_fn(heating_data=heating_data)
     except (BasePyTewkeError, TimeoutError) as err:
-        LOGGER.debug("Heating enablement probe failed: %s", err)
+        LOGGER.debug("Heating enablement probe failed: %s", _format_error(err))
         return None, True
     return (probe_result if isinstance(probe_result, bool) else None), False
 
@@ -195,6 +207,7 @@ def set_heating_enabled(
         ):
             cancel_climate_state_listener(entry)
         return
+    _set_runtime_attr(runtime_data, "climate_unloaded", value=False)
     if prev is False:
         coordinator = getattr(runtime_data, "coordinator", None)
         if (
@@ -1298,47 +1311,153 @@ def _schedule_reconcile_push(
         LOGGER.debug("Skipping delayed heating reconcile timer", exc_info=True)
 
 
+_HEATING_PUSH_DEBOUNCE_SECS = 0.25
+
+
+def _set_runtime_attr(runtime_data: object, name: str, *, value: object) -> None:
+    """Assign an attribute on `runtime_data`, ignoring read-only test stubs."""
+    with contextlib.suppress(AttributeError):
+        setattr(runtime_data, name, value)
+
+
+def _cancel_heating_push_debounce(runtime_data: object) -> None:
+    """Cancel any armed debounced `/heating` push timer on `runtime_data`."""
+    debounce_unsub: Callable[[], None] | None = getattr(
+        runtime_data, "heating_push_debounce_unsub", None
+    )
+    if debounce_unsub is not None:
+        debounce_unsub()
+        _set_runtime_attr(runtime_data, "heating_push_debounce_unsub", value=None)
+
+
+@callback
+def _schedule_debounced_heating_push(
+    hass: HomeAssistant,
+    entry: TewkeConfigEntry,
+) -> None:
+    """Coalesce rapid `state_changed` bursts into a single `/heating` push."""
+    runtime_data = getattr(entry, "runtime_data", None)
+    if runtime_data is None or getattr(runtime_data, "climate_unloaded", False):
+        return
+    _cancel_heating_push_debounce(runtime_data)
+
+    if not isinstance(getattr(hass, "loop", None), asyncio.AbstractEventLoop):
+        hass.async_create_task(async_push_heating_state(hass, entry))
+        return
+
+    @callback
+    def _on_debounced_push(_now: datetime) -> None:
+        _set_runtime_attr(runtime_data, "heating_push_debounce_unsub", value=None)
+        if getattr(runtime_data, "climate_unloaded", False):
+            return
+        hass.async_create_task(async_push_heating_state(hass, entry))
+
+    try:
+        runtime_data.heating_push_debounce_unsub = async_call_later(
+            hass, _HEATING_PUSH_DEBOUNCE_SECS, _on_debounced_push
+        )
+    except Exception:  # noqa: BLE001
+        LOGGER.debug(
+            "Falling back to immediate heating push without debounce timer",
+            exc_info=True,
+        )
+        hass.async_create_task(async_push_heating_state(hass, entry))
+
+
+def _ensure_heating_push_lock(runtime_data: object) -> asyncio.Lock:
+    """Return the per-entry heating push lock, attaching one on mock stubs."""
+    push_lock: asyncio.Lock | None = getattr(runtime_data, "heating_push_lock", None)
+    if push_lock is None:
+        push_lock = asyncio.Lock()
+        _set_runtime_attr(runtime_data, "heating_push_lock", value=push_lock)
+    return push_lock
+
+
+async def _async_push_heating_once(
+    hass: HomeAssistant,
+    entry: TewkeConfigEntry,
+    runtime_data: object,
+) -> HeatingData | None:
+    """Execute one CoAP `/heating` push iteration while holding `heating_push_lock`."""
+    tap = getattr(runtime_data, "tap", None)
+    climate_entities = get_configured_climate_entities(entry)
+    if not climate_entities:
+        climate_entities = _adopt_tap_zones_if_unconfigured(hass, entry)
+    _set_runtime_attr(runtime_data, "initial_heating_sync_done", value=True)
+
+    try:
+        if not climate_entities:
+            updated: HeatingData = await tap.clear_heating()
+        else:
+            zones = build_heating_zones(hass, entry)
+            updated = await tap.set_heating(zones, active=True)
+    except PyTewkeCoapError as err:
+        _set_runtime_attr(runtime_data, "heating_push_result", value=None)
+        if err.response_code == CoapCode.FORBIDDEN:
+            _set_runtime_attr(runtime_data, "heating_push_dirty", value=False)
+            set_heating_enabled(hass, entry, enabled=False)
+            LOGGER.debug("HA heating disabled on Tewke Tap (4.03 Forbidden)")
+            return None
+        LOGGER.warning(
+            "Failed to push heating state to Tewke Tap: %s",
+            _format_error(err),
+        )
+        return None
+    except (BasePyTewkeError, TimeoutError) as err:
+        _set_runtime_attr(runtime_data, "heating_push_result", value=None)
+        LOGGER.warning(
+            "Failed to push heating state to Tewke Tap: %s",
+            _format_error(err),
+        )
+        return None
+
+    coordinator = getattr(runtime_data, "coordinator", None)
+    if coordinator is not None and coordinator.data is not None:
+        coordinator.async_set_updated_data({**coordinator.data, "heating": updated})
+    _set_runtime_attr(runtime_data, "heating_push_result", value=updated)
+    return updated
+
+
 async def async_push_heating_state(
     hass: HomeAssistant,
     entry: TewkeConfigEntry,
 ) -> HeatingData | None:
     """Push current HA climate zone states (or clear heating) to the Tap over CoAP."""
-    if not hasattr(entry, "runtime_data") or entry.runtime_data is None:
+    runtime_data = getattr(entry, "runtime_data", None)
+    if runtime_data is None:
         return None
 
-    tap = entry.runtime_data.tap
+    _cancel_heating_push_debounce(runtime_data)
+    tap = runtime_data.tap
     if (
         not tap_supports_heating(tap)
-        or getattr(entry.runtime_data, "heating_enabled", None) is False
+        or getattr(runtime_data, "heating_enabled", None) is False
+        or getattr(runtime_data, "climate_unloaded", False)
     ):
         return None
 
-    climate_entities = get_configured_climate_entities(entry)
-    if not climate_entities:
-        climate_entities = _adopt_tap_zones_if_unconfigured(hass, entry)
-    entry.runtime_data.initial_heating_sync_done = True
+    push_lock = _ensure_heating_push_lock(runtime_data)
+    _set_runtime_attr(runtime_data, "heating_push_dirty", value=True)
 
-    try:
-        if not climate_entities:
-            updated = await tap.clear_heating()
-        else:
-            zones = build_heating_zones(hass, entry)
-            updated = await tap.set_heating(zones, active=True)
-    except PyTewkeCoapError as err:
-        if err.response_code == CoapCode.FORBIDDEN:
-            set_heating_enabled(hass, entry, enabled=False)
-            LOGGER.debug("HA heating disabled on Tewke Tap (4.03 Forbidden)")
-            return None
-        LOGGER.warning("Failed to push heating state to Tewke Tap: %s", err)
-        return None
-    except (BasePyTewkeError, TimeoutError) as err:
-        LOGGER.warning("Failed to push heating state to Tewke Tap: %s", err)
-        return None
+    async with push_lock:
+        if not getattr(runtime_data, "heating_push_dirty", True):
+            return getattr(runtime_data, "heating_push_result", None)
 
-    coordinator = entry.runtime_data.coordinator
-    if coordinator.data is not None:
-        coordinator.async_set_updated_data({**coordinator.data, "heating": updated})
-    return updated
+        last_result: HeatingData | None = None
+        while getattr(runtime_data, "heating_push_dirty", True):
+            _set_runtime_attr(runtime_data, "heating_push_dirty", value=False)
+            if (
+                not tap_supports_heating(tap)
+                or getattr(runtime_data, "heating_enabled", None) is False
+                or getattr(runtime_data, "climate_unloaded", False)
+            ):
+                _set_runtime_attr(runtime_data, "heating_push_result", value=None)
+                return None
+            last_result = await _async_push_heating_once(hass, entry, runtime_data)
+            if not hasattr(runtime_data, "heating_push_dirty"):
+                return last_result
+
+        return last_result
 
 
 async def _async_call_climate_service(
@@ -1863,6 +1982,9 @@ def cancel_climate_state_listener(entry: TewkeConfigEntry) -> None:
         return
     if hasattr(runtime_data, "climate_unloaded"):
         runtime_data.climate_unloaded = True
+    if hasattr(runtime_data, "heating_push_dirty"):
+        runtime_data.heating_push_dirty = False
+    _cancel_heating_push_debounce(runtime_data)
     unsub: Callable[[], None] | None = getattr(runtime_data, "climate_unsub", None)
     if unsub is not None:
         unsub()
@@ -1959,7 +2081,7 @@ def async_setup_climate_state_listener(
                 )
             )
             return
-        hass.async_create_task(async_push_heating_state(hass, entry))
+        _schedule_debounced_heating_push(hass, entry)
 
     entry.runtime_data.climate_unsub = async_track_state_change_event(
         hass,

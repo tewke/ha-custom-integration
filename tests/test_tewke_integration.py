@@ -71,6 +71,7 @@ from custom_components.tewke.heating import (
     async_push_heating_state,
     async_setup_climate_state_listener,
     build_heating_zones,
+    cancel_climate_state_listener,
     tap_supports_heating,
 )
 from custom_components.tewke.light import async_setup_entry as async_setup_light_entry
@@ -3714,6 +3715,273 @@ class TestHeatingFeatureFlagGating(unittest.IsolatedAsyncioTestCase):
         target_cb({0: shared_target})
         assert len(updates) == 3
         assert coordinator.data["targets"][0].is_on is False
+
+    async def test_multi_zone_heating_push_debounce_and_cancel(self) -> None:
+        """ENG-4572: 6-zone state_changed bursts coalesce and cancel cleanly."""
+        zone_ids = [
+            "climate.living_room",
+            "climate.cloakroom",
+            "climate.dining_room",
+            "climate.hallway",
+            "climate.utility",
+            "climate.office",
+        ]
+        states: dict[str, SimpleNamespace] = {
+            zid: SimpleNamespace(
+                state="heat",
+                attributes={
+                    "friendly_name": zid.split(".")[1].replace("_", " ").title(),
+                    "current_temperature": 19.0,
+                    "temperature": 20.0,
+                    "hvac_modes": ["heat", "off"],
+                    "supported_features": ClimateEntityFeature.TARGET_TEMPERATURE,
+                },
+            )
+            for zid in zone_ids
+        }
+
+        loop = asyncio.get_running_loop()
+        hass = MagicMock(loop=loop)
+        scheduled_tasks: list[asyncio.Task[object]] = []
+        hass.async_create_task = MagicMock(
+            side_effect=lambda coro: (
+                task := loop.create_task(coro),
+                scheduled_tasks.append(task),
+                task,
+            )[2]
+        )
+        hass.states.get = MagicMock(side_effect=states.get)
+        hass.config.units.temperature_unit = UnitOfTemperature.CELSIUS
+
+        entry = _make_mock_entry(scene_control_types={})
+        entry.options = {CONF_CLIMATE_ENTITIES: list(zone_ids)}
+        pushed_snapshots: list[dict[str, HeatingZoneData]] = []
+
+        async def _fake_set_heating(
+            zones: dict[str, HeatingZoneData],
+            *,
+            active: bool = True,
+        ) -> HeatingData:
+            pushed_snapshots.append(dict(zones))
+            return HeatingData(active=active, zones=dict(zones), enabled=True)
+
+        tap = MagicMock(
+            wall_dock_id="00a65ca37eef9d87",
+            resources={
+                "heating": ResourceInfo(path="/heating", rt="heating", obs=True)
+            },
+            set_heating=AsyncMock(side_effect=_fake_set_heating),
+        )
+        entry.runtime_data = TewkeData(
+            host="192.168.11.50",
+            tap=tap,
+            coordinator=MagicMock(data={"heating": None}),
+            scene_control_types={},
+            heating_enabled=True,
+        )
+
+        timer_callbacks: list[object] = []
+        timer_cancels: list[MagicMock] = []
+
+        def _fake_call_later(_hass: object, _delay: float, cb: object) -> MagicMock:
+            unsub = MagicMock()
+            timer_callbacks.append(cb)
+            timer_cancels.append(unsub)
+            return unsub
+
+        with (
+            patch(
+                "custom_components.tewke.heating.async_track_state_change_event",
+                return_value=MagicMock(),
+            ) as track_mock,
+            patch(
+                "custom_components.tewke.heating.async_call_later",
+                side_effect=_fake_call_later,
+            ),
+        ):
+            async_setup_climate_state_listener(hass, entry)
+            state_listener = track_mock.call_args.args[2]
+            await asyncio.gather(*scheduled_tasks)
+            scheduled_tasks.clear()
+            pushed_snapshots.clear()
+            tap.set_heating.reset_mock()
+
+            # 6 simultaneous zone changes cancel 5 prior timers and fire 1 push
+            for idx, zid in enumerate(zone_ids):
+                old_s = SimpleNamespace(
+                    state=states[zid].state, attributes=dict(states[zid].attributes)
+                )
+                states[zid].attributes["temperature"] = 21.0 + idx * 0.5
+                state_listener(
+                    SimpleNamespace(
+                        data={
+                            "entity_id": zid,
+                            "old_state": old_s,
+                            "new_state": states[zid],
+                        }
+                    )
+                )
+
+            assert len(timer_callbacks) == 6
+            for prev_unsub in timer_cancels[:-1]:
+                prev_unsub.assert_called_once()
+            timer_cancels[-1].assert_not_called()
+
+            final_cb = timer_callbacks[-1]
+            assert callable(final_cb)
+            final_cb(None)
+            await asyncio.gather(*scheduled_tasks)
+            assert tap.set_heating.await_count == 1
+            assert pushed_snapshots[0]["climate.office"].target_temperature == 23.5
+
+            # Teardown cancels armed debounce timer and tolerates SimpleNamespace stubs
+            state_listener(
+                SimpleNamespace(
+                    data={
+                        "entity_id": "climate.office",
+                        "old_state": states["climate.office"],
+                        "new_state": states["climate.office"],
+                    }
+                )
+            )
+            armed_unsub = timer_cancels[-1]
+            cancel_climate_state_listener(entry)
+            armed_unsub.assert_called_once()
+            assert entry.runtime_data.heating_push_debounce_unsub is None
+            ns_entry = SimpleNamespace(runtime_data=SimpleNamespace(host="192.168.1.5"))
+            cancel_climate_state_listener(ns_entry)  # type: ignore[arg-type]
+
+    async def test_heating_push_single_flight_deselect_and_timeout_log(self) -> None:
+        """ENG-4572: concurrent pushes serialise and mid-push deselect clears."""
+        states: dict[str, SimpleNamespace] = {
+            "climate.living_room": SimpleNamespace(
+                state="heat",
+                attributes={
+                    "friendly_name": "Living Room",
+                    "current_temperature": 19.0,
+                    "temperature": 20.0,
+                    "hvac_modes": ["heat", "off"],
+                    "supported_features": ClimateEntityFeature.TARGET_TEMPERATURE,
+                },
+            )
+        }
+        hass = MagicMock()
+        hass.states.get = MagicMock(side_effect=states.get)
+        hass.config.units.temperature_unit = UnitOfTemperature.CELSIUS
+        entry = _make_mock_entry(scene_control_types={})
+        entry.options = {CONF_CLIMATE_ENTITIES: ["climate.living_room"]}
+
+        in_flight = 0
+        max_in_flight = 0
+        first_started = asyncio.Event()
+        release_first = asyncio.Event()
+        call_num = 0
+
+        async def _gated_set_heating(
+            zones: dict[str, HeatingZoneData],
+            *,
+            active: bool = True,
+        ) -> HeatingData:
+            nonlocal in_flight, max_in_flight, call_num
+            call_num += 1
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            try:
+                if call_num == 1:
+                    first_started.set()
+                    await release_first.wait()
+                return HeatingData(active=active, zones=dict(zones), enabled=True)
+            finally:
+                in_flight -= 1
+
+        tap = MagicMock(
+            wall_dock_id="00a65ca37eef9d87",
+            resources={
+                "heating": ResourceInfo(path="/heating", rt="heating", obs=True)
+            },
+            set_heating=AsyncMock(side_effect=_gated_set_heating),
+            clear_heating=AsyncMock(
+                return_value=HeatingData(active=False, zones={}, enabled=True)
+            ),
+        )
+        entry.runtime_data = TewkeData(
+            host="192.168.11.50",
+            tap=tap,
+            coordinator=MagicMock(data={"heating": None}),
+            scene_control_types={},
+            heating_enabled=True,
+        )
+
+        p1 = asyncio.create_task(async_push_heating_state(hass, entry))
+        await first_started.wait()
+        states["climate.living_room"].attributes["temperature"] = 24.0
+        concurrent = [
+            asyncio.create_task(async_push_heating_state(hass, entry)) for _ in range(5)
+        ]
+        await asyncio.sleep(0.01)
+        release_first.set()
+        results = await asyncio.gather(p1, *concurrent)
+
+        assert max_in_flight == 1
+        assert tap.set_heating.await_count == 2
+        assert all(
+            r is not None and r.zones["climate.living_room"].target_temperature == 24.0
+            for r in results
+        )
+
+        # Mid-push deselection re-evaluates climate_entities and calls clear_heating()
+        call_num = 0
+        first_started.clear()
+        release_first.clear()
+        p_deselect_1 = asyncio.create_task(async_push_heating_state(hass, entry))
+        await first_started.wait()
+        entry.options = {CONF_CLIMATE_ENTITIES: []}
+        p_deselect_2 = asyncio.create_task(async_push_heating_state(hass, entry))
+        await asyncio.sleep(0.01)
+        release_first.set()
+        _, cleared_res = await asyncio.gather(p_deselect_1, p_deselect_2)
+        tap.clear_heating.assert_awaited_once()
+        assert cleared_res is not None
+        assert cleared_res.active is False
+
+    async def test_heating_push_bare_timeout_logs_type_name(self) -> None:
+        """ENG-4572: bare TimeoutError() logs 'TimeoutError' without blank colon."""
+        hass = MagicMock()
+        hass.states.get = MagicMock(
+            return_value=SimpleNamespace(
+                state="heat",
+                attributes={
+                    "friendly_name": "Living Room",
+                    "current_temperature": 19.0,
+                    "temperature": 20.0,
+                    "hvac_modes": ["heat", "off"],
+                    "supported_features": ClimateEntityFeature.TARGET_TEMPERATURE,
+                },
+            )
+        )
+        hass.config.units.temperature_unit = UnitOfTemperature.CELSIUS
+        entry = _make_mock_entry(scene_control_types={})
+        entry.options = {CONF_CLIMATE_ENTITIES: ["climate.living_room"]}
+        tap = MagicMock(
+            wall_dock_id="00a65ca37eef9d87",
+            resources={
+                "heating": ResourceInfo(path="/heating", rt="heating", obs=True)
+            },
+            set_heating=AsyncMock(side_effect=TimeoutError()),
+        )
+        entry.runtime_data = TewkeData(
+            host="192.168.11.50",
+            tap=tap,
+            coordinator=MagicMock(data={"heating": None}),
+            scene_control_types={},
+            heating_enabled=True,
+        )
+        with self.assertLogs("custom_components.tewke", level="WARNING") as warn_logs:
+            assert await async_push_heating_state(hass, entry) is None
+        assert any(
+            "Failed to push heating state to Tewke Tap: TimeoutError" in m
+            for m in warn_logs.output
+        )
 
 
 if __name__ == "__main__":

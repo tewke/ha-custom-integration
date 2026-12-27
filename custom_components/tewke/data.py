@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    import asyncio
     from collections.abc import Callable
 
     import pytewke
     from homeassistant.config_entries import ConfigEntry
-    from pytewke.data import Scene
+    from pytewke.data import HeatingData, Scene
 
     from .coordinator import TewkeCoordinator
 
@@ -80,3 +80,7 @@ class TewkeData:
         default_factory=dict
     )
     heating_zone_locks: dict[str, asyncio.Lock] = field(default_factory=dict)
+    heating_push_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    heating_push_dirty: bool = False
+    heating_push_result: HeatingData | None = None
+    heating_push_debounce_unsub: Callable[[], None] | None = None

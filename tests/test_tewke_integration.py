@@ -3806,7 +3806,7 @@ class TestHeatingFeatureFlagGating(unittest.IsolatedAsyncioTestCase):
             pushed_snapshots.clear()
             tap.set_heating.reset_mock()
 
-            # 6 simultaneous zone changes cancel 5 prior timers and fire 1 push
+            # 6 simultaneous zone changes keep the armed 250 ms timer and fire 1 push
             for idx, zid in enumerate(zone_ids):
                 old_s = SimpleNamespace(
                     state=states[zid].state, attributes=dict(states[zid].attributes)
@@ -3822,12 +3822,10 @@ class TestHeatingFeatureFlagGating(unittest.IsolatedAsyncioTestCase):
                     )
                 )
 
-            assert len(timer_callbacks) == 6
-            for prev_unsub in timer_cancels[:-1]:
-                prev_unsub.assert_called_once()
-            timer_cancels[-1].assert_not_called()
+            assert len(timer_callbacks) == 1
+            timer_cancels[0].assert_not_called()
 
-            final_cb = timer_callbacks[-1]
+            final_cb = timer_callbacks[0]
             assert callable(final_cb)
             final_cb(None)
             await asyncio.gather(*scheduled_tasks)

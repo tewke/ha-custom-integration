@@ -903,7 +903,7 @@ wheels = [
 
 [[package]]
 name = "ha-custom-integration"
-version = "0.3.0"
+version = "0.3.1"
 source = { virtual = "." }
 dependencies = [
     { name = "colorlog" },
@@ -922,7 +922,7 @@ dev = [
 requires-dist = [
     { name = "colorlog", specifier = "==6.10.1" },
     { name = "homeassistant", specifier = "==2026.5.1" },
-    { name = "pytewke", specifier = "==0.9.0" },
+    { name = "pytewke", specifier = "==0.9.1" },
     { name = "voluptuous", specifier = ">=0.15.2" },
 ]
 
@@ -1684,16 +1684,16 @@ sdist = { url = "https://files.pythonhosted.org/packages/08/64/a99f27d3b4347486c
 
 [[package]]
 name = "pytewke"
-version = "0.9.0"
+version = "0.9.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiocoap" },
     { name = "cbor2" },
     { name = "pydantic" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/d7/26/cf70bd0c072210f7c60ccc90cd1552ceca7d4109d3b3ccbef32090fe36e2/pytewke-0.9.0.tar.gz", hash = "sha256:ae70ef9438117a88e7797297d875f8271e3c1d34fb30dece426438981225b4a5", size = 31443198, upload-time = "2026-12-17T10:13:57.775Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/26/87/29507a93d718c3fe2b7872e1c439d1774a0d6df9c8a08e045c668fa657e6/pytewke-0.9.1.tar.gz", hash = "sha256:aa029295c0b9881bc02070c8c461fed68a41de237b37ef67e3c4b160228bb99a", size = 33676094, upload-time = "2026-12-27T22:07:34.089Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/bb/de/f6493a6cb980b1fb1de5a2808aea7390cbf41c52a207d30f3b9dd192ad38/pytewke-0.9.0-py3-none-any.whl", hash = "sha256:051d9e9e2b738210a6eea3a8025909d0595156ac01fa7590c338215eb3fb7eb8", size = 37392, upload-time = "2026-12-17T10:13:55.928Z" },
+    { url = "https://files.pythonhosted.org/packages/fb/3f/8a7a4b15350c2a60ceb98e78575143068e8abed49cdc1fd261c72fcf7b5e/pytewke-0.9.1-py3-none-any.whl", hash = "sha256:e500598bd829f2d4b9cc60cc56424597ad585050b4ac0ef814c70e300650c04b", size = 38177, upload-time = "2026-12-27T22:07:31.935Z" },
 ]
 
 [[package]]

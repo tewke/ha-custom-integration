@@ -1335,11 +1335,12 @@ def _schedule_debounced_heating_push(
     hass: HomeAssistant,
     entry: TewkeConfigEntry,
 ) -> None:
-    """Coalesce rapid `state_changed` bursts into a single `/heating` push."""
+    """Coalesce rapid `state_changed` bursts within a bounded 250 ms window."""
     runtime_data = getattr(entry, "runtime_data", None)
     if runtime_data is None or getattr(runtime_data, "climate_unloaded", False):
         return
-    _cancel_heating_push_debounce(runtime_data)
+    if getattr(runtime_data, "heating_push_debounce_unsub", None) is not None:
+        return
 
     if not isinstance(getattr(hass, "loop", None), asyncio.AbstractEventLoop):
         hass.async_create_task(async_push_heating_state(hass, entry))

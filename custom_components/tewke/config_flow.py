@@ -96,6 +96,31 @@ def _build_unique_scene_labels(scenes: dict[str, Scene]) -> dict[str, str]:
     return label_to_id
 
 
+def _parse_climate_selection(
+    user_input: dict[str, Any],
+    existing_entities: list[str],
+) -> tuple[list[str], str | None]:
+    """Normalise selected climate entities and primary room entity from form input."""
+    raw_entities = user_input.get(CONF_CLIMATE_ENTITIES) or []
+    cleaned_entities = (
+        [str(e) for e in raw_entities if isinstance(e, str)]
+        if isinstance(raw_entities, list)
+        else []
+    )
+    raw_primary = user_input.get(CONF_PRIMARY_CLIMATE_ENTITY)
+    primary_entity = (
+        raw_primary if isinstance(raw_primary, str) and raw_primary else None
+    )
+    if not cleaned_entities:
+        if not existing_entities and primary_entity:
+            cleaned_entities = [primary_entity]
+        else:
+            primary_entity = None
+    elif primary_entity and primary_entity not in cleaned_entities:
+        primary_entity = None
+    return cleaned_entities, primary_entity
+
+
 class TewkeConfigFlow(ConfigFlow, domain=DOMAIN):
     """Handle a config flow for Tewke."""
 
@@ -179,6 +204,7 @@ class TewkeConfigFlow(ConfigFlow, domain=DOMAIN):
             step_id="manual",
             data_schema=vol.Schema({vol.Required(CONF_HOST): str}),
             errors=errors,
+            last_step=False,
         )
 
     async def async_step_reconfigure(
@@ -242,6 +268,7 @@ class TewkeConfigFlow(ConfigFlow, domain=DOMAIN):
                 "name": self._discovered_name,
                 "room_suffix": room_suffix,
             },
+            last_step=False,
         )
 
     async def _async_close_tap(self) -> None:
@@ -372,6 +399,7 @@ class TewkeConfigFlow(ConfigFlow, domain=DOMAIN):
         return self.async_show_form(
             step_id="confirm_control_types",
             data_schema=vol.Schema(fields),
+            last_step=False,
         )
 
     async def async_step_fan_default_speeds(
@@ -410,6 +438,7 @@ class TewkeConfigFlow(ConfigFlow, domain=DOMAIN):
                     for label, scene_id in label_to_id.items()
                 }
             ),
+            last_step=False,
         )
 
     async def _async_next_after_scenes(self) -> ConfigFlowResult:
@@ -442,25 +471,10 @@ class TewkeConfigFlow(ConfigFlow, domain=DOMAIN):
         existing_primary: str | None = getattr(self, "_primary_climate_entity", None)
 
         if user_input is not None:
-            raw_entities = user_input.get(CONF_CLIMATE_ENTITIES) or []
-            cleaned_entities = (
-                [str(e) for e in raw_entities if isinstance(e, str)]
-                if isinstance(raw_entities, list)
-                else []
-            )
-            raw_primary = user_input.get(CONF_PRIMARY_CLIMATE_ENTITY)
-            primary_entity = (
-                raw_primary if isinstance(raw_primary, str) and raw_primary else None
-            )
-            if not cleaned_entities:
-                if not existing_entities and primary_entity:
-                    cleaned_entities = [primary_entity]
-                else:
-                    primary_entity = None
-            elif primary_entity and primary_entity not in cleaned_entities:
-                primary_entity = None
-            self._climate_entities = cleaned_entities
-            self._primary_climate_entity = primary_entity
+            (
+                self._climate_entities,
+                self._primary_climate_entity,
+            ) = _parse_climate_selection(user_input, existing_entities)
             return await self.async_step_confirmation()
 
         if not existing_entities and self._tap is not None:
@@ -494,12 +508,13 @@ class TewkeConfigFlow(ConfigFlow, domain=DOMAIN):
         return self.async_show_form(
             step_id="heating",
             data_schema=vol.Schema(schema_fields),
+            last_step=False,
         )
 
     async def async_step_confirmation(
         self, user_input: dict[str, str] | None = None
     ) -> ConfigFlowResult:
-        """Show confirmation before creating the config entry."""
+        """Show confirmation before creating or updating the config entry."""
         if user_input is not None:
             await self._async_close_tap()
             data = {
@@ -538,10 +553,22 @@ class TewkeConfigFlow(ConfigFlow, domain=DOMAIN):
                 data=data,
             )
 
-        return self.async_show_form(
-            step_id="confirmation",
-            description_placeholders={"name": self._discovered_name},
+        step_id = (
+            "reconfigure_confirmation"
+            if self.source == SOURCE_RECONFIGURE
+            else "confirmation"
         )
+        return self.async_show_form(
+            step_id=step_id,
+            description_placeholders={"name": self._discovered_name},
+            last_step=True,
+        )
+
+    async def async_step_reconfigure_confirmation(
+        self, user_input: dict[str, str] | None = None
+    ) -> ConfigFlowResult:
+        """Show confirmation before saving reconfiguration changes."""
+        return await self.async_step_confirmation(user_input)
 
 
 class TewkeOptionsFlow(OptionsFlow):
@@ -669,6 +696,24 @@ class TewkeOptionsFlow(OptionsFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Manage fan default speed and heating climate entity options."""
+        return await self._async_handle_options(user_input)
+
+    async def async_step_fan_options(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Manage default fan scene dimming options."""
+        return await self._async_handle_options(user_input)
+
+    async def async_step_heating_options(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Manage Tap climate entity options."""
+        return await self._async_handle_options(user_input)
+
+    async def _async_handle_options(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Render and save the active options step for this Tap."""
         entry = self.config_entry
         scene_control_types: dict[str, str] = entry.data.get("scene_control_types", {})
         disabled_scenes = entry.data.get(CONF_DISABLED_SCENES, [])
@@ -718,28 +763,13 @@ class TewkeOptionsFlow(OptionsFlow):
                     if name in label_to_id
                 }
             if supports_heating:
-                existing_entities = get_configured_climate_entities(entry)
-                raw_entities = user_input.get(CONF_CLIMATE_ENTITIES) or []
-                cleaned_entities = (
-                    [str(e) for e in raw_entities if isinstance(e, str)]
-                    if isinstance(raw_entities, list)
-                    else []
+                (
+                    options_data[CONF_CLIMATE_ENTITIES],
+                    options_data[CONF_PRIMARY_CLIMATE_ENTITY],
+                ) = _parse_climate_selection(
+                    user_input,
+                    get_configured_climate_entities(entry),
                 )
-                raw_primary = user_input.get(CONF_PRIMARY_CLIMATE_ENTITY)
-                primary_entity = (
-                    raw_primary
-                    if isinstance(raw_primary, str) and raw_primary
-                    else None
-                )
-                if not cleaned_entities:
-                    if not existing_entities and primary_entity:
-                        cleaned_entities = [primary_entity]
-                    else:
-                        primary_entity = None
-                elif primary_entity and primary_entity not in cleaned_entities:
-                    primary_entity = None
-                options_data[CONF_CLIMATE_ENTITIES] = cleaned_entities
-                options_data[CONF_PRIMARY_CLIMATE_ENTITY] = primary_entity
             return self.async_create_entry(data=options_data)
 
         schema_fields: dict[Any, Any] = {
@@ -753,7 +783,15 @@ class TewkeOptionsFlow(OptionsFlow):
         if supports_heating:
             schema_fields.update(self._build_heating_options_fields(entry, coordinator))
 
+        if fan_scenes and supports_heating:
+            step_id = "init"
+        elif supports_heating:
+            step_id = "heating_options"
+        else:
+            step_id = "fan_options"
+
         return self.async_show_form(
-            step_id="init",
+            step_id=step_id,
             data_schema=vol.Schema(schema_fields),
+            last_step=True,
         )

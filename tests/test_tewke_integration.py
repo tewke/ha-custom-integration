@@ -654,6 +654,7 @@ class TestConfigFlowUserStep(unittest.IsolatedAsyncioTestCase):
         initial = await flow.async_step_manual()
         assert initial["type"] == "form"
         assert initial["step_id"] == "manual"
+        assert initial["last_step"] is False
         assert initial["errors"] == {}
 
         with patch("custom_components.tewke.config_flow.pytewke.Tap") as mock_tap_cls:
@@ -797,6 +798,8 @@ class TestConfigFlowUserStep(unittest.IsolatedAsyncioTestCase):
                 assert set(left.keys()) == set(right.keys()), f"Key mismatch at {path}"
                 for key in left:
                     _assert_matching_keys(left[key], right[key], f"{path}.{key}")
+            elif isinstance(right, str):
+                assert "[%key:" not in right, f"Unresolved key reference at {path}"
 
         _assert_matching_keys(strings, en_trans)
         user_step = strings["config"]["step"]["user"]
@@ -806,7 +809,14 @@ class TestConfigFlowUserStep(unittest.IsolatedAsyncioTestCase):
             "manual",
         ]
         assert "auto_discovery" in strings["config"]["abort"]
+        assert "reconfigure_successful" in strings["config"]["abort"]
         assert "manual" in strings["config"]["step"]
+        assert "reconfigure_confirmation" in strings["config"]["step"]
+        assert set(strings["options"]["step"].keys()) == {
+            "init",
+            "fan_options",
+            "heating_options",
+        }
 
 
 class TestHeatingBridgeAndFlows(unittest.IsolatedAsyncioTestCase):
@@ -1012,6 +1022,7 @@ class TestHeatingBridgeAndFlows(unittest.IsolatedAsyncioTestCase):
         step_res = await flow.async_step_confirm_control_types()
         assert step_res["type"] == "form"
         assert step_res["step_id"] == "heating"
+        assert step_res["last_step"] is False
 
         # Submit heating entities -> proceeds to confirmation
         step_res2 = await flow.async_step_heating(
@@ -1022,6 +1033,7 @@ class TestHeatingBridgeAndFlows(unittest.IsolatedAsyncioTestCase):
         )
         assert step_res2["type"] == "form"
         assert step_res2["step_id"] == "confirmation"
+        assert step_res2["last_step"] is True
 
         # Submit confirmation -> creates entry with climate entities
         create_res = await flow.async_step_confirmation({})
@@ -1053,14 +1065,18 @@ class TestHeatingBridgeAndFlows(unittest.IsolatedAsyncioTestCase):
         step_res = await flow.async_step_reconfigure()
         assert step_res["type"] == "form"
         assert step_res["step_id"] == "heating"
+        assert step_res["last_step"] is False
 
-        await flow.async_step_heating(
+        confirm_res = await flow.async_step_heating(
             {
                 CONF_CLIMATE_ENTITIES: ["climate.bedroom", "climate.kitchen"],
                 CONF_PRIMARY_CLIMATE_ENTITY: "climate.bedroom",
             }
         )
-        abort_res = await flow.async_step_confirmation({})
+        assert confirm_res["type"] == "form"
+        assert confirm_res["step_id"] == "reconfigure_confirmation"
+        assert confirm_res["last_step"] is True
+        abort_res = await flow.async_step_reconfigure_confirmation({})
         assert abort_res["reason"] == "reconfigure_successful"
         updated_data = flow.hass.config_entries.async_update_entry.call_args.kwargs[
             "data"
@@ -2823,8 +2839,18 @@ class TestHeatingFeatureFlagGating(unittest.IsolatedAsyncioTestCase):
             opt_flow_reopen.hass = MagicMock()
             opt_res2 = await opt_flow_reopen.async_step_init()
             assert opt_res2["type"] == "form"
+            assert opt_res2["step_id"] == "heating_options"
+            assert opt_res2["last_step"] is True
             assert entry.runtime_data.heating_enabled is True
             legacy_tap.check_heating_enabled.assert_not_called()
+            saved_heating = await opt_flow_reopen.async_step_heating_options(
+                {
+                    CONF_CLIMATE_ENTITIES: ["climate.bathroom"],
+                    CONF_PRIMARY_CLIMATE_ENTITY: "climate.bathroom",
+                }
+            )
+            assert saved_heating["type"] == "create_entry"
+            assert saved_heating["data"][CONF_CLIMATE_ENTITIES] == ["climate.bathroom"]
 
     async def test_options_flow_preserves_prior_enablement_on_transient_error(
         self,
@@ -2915,12 +2941,28 @@ class TestHeatingFeatureFlagGating(unittest.IsolatedAsyncioTestCase):
         ):
             form = await opt_flow.async_step_init()
             assert form["type"] == "form"
+            assert form["step_id"] == "fan_options"
+            assert form["last_step"] is True
             schema_keys = {str(k) for k in form["data_schema"].schema}
             assert "Ceiling Fan" in schema_keys
             assert CONF_CLIMATE_ENTITIES not in schema_keys
             assert CONF_PRIMARY_CLIMATE_ENTITY not in schema_keys
             assert entry.runtime_data.heating_enabled is False
             tap.check_heating_enabled.assert_not_called()
+            saved_fan = await opt_flow.async_step_fan_options({"Ceiling Fan": 75})
+            assert saved_fan["type"] == "create_entry"
+            assert saved_fan["data"]["default_scene_fan_dimming"] == {"s_fan": 75}
+
+            # When both fan scenes and heating are enabled, step_id is "init".
+            tap.get_heating = AsyncMock(
+                return_value=HeatingData(active=False, zones={}, enabled=True)
+            )
+            opt_flow_both = TewkeOptionsFlow()
+            opt_flow_both.hass = MagicMock()
+            form_both = await opt_flow_both.async_step_init()
+            assert form_both["type"] == "form"
+            assert form_both["step_id"] == "init"
+            assert form_both["last_step"] is True
 
     async def test_refresh_heating_guards_stale_prev_and_get_403_and_recovery_push(
         self,

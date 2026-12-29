@@ -8,7 +8,7 @@
   - [Features](#features)
   - [Prerequisites](#prerequisites)
   - [How to install](#how-to-install)
-    - [HACS](#hacs-recommended)
+    - [Home Assistant Marketplace](#home-assistant-marketplace-recommended)
     - [Manual](#manual)
   - [Issues](#issues)
 
@@ -54,18 +54,25 @@ mDNS forwarding, open **Settings** > **Devices & services** >
 **Add integration**, search for **Tewke**, and select
 **Enter IP address or hostname manually (advanced)**.
 
-If you are installing via HACS rather than the Home Assistant Marketplace, you
-will also need [HACS](https://www.hacs.xyz/) installed on your instance of Home
-Assistant.
+Home Assistant 2026.11 or newer includes the built-in **Marketplace**. On Home
+Assistant 2026.10 and older, you will need [HACS](https://www.hacs.xyz/)
+installed instead.
 
 ## How to install
 
 There are multiple ways of installing the integration.
 
-### HACS (Recommended)
+### Home Assistant Marketplace (Recommended)
 
-Simply search HACS for "Tewke", press Download,
-then restart Home Assistant in order for it to pick up the integration.
+1. In Home Assistant, go to **Settings** > **Marketplace** (if opening it for
+   the first time, read and accept the community content warning).
+2. Search for **Tewke**, open the integration page, and select **Install**,
+   then confirm **Install** in the dialog.
+3. If Home Assistant prompts for a restart under **Settings** > **System** >
+   **Repairs**, restart Home Assistant so the integration can be loaded.
+
+> On Home Assistant 2026.10 and older, open **HACS**, search for **Tewke**,
+> select **Download**, and restart Home Assistant.
 
 ### Manual
 

@@ -9,6 +9,7 @@
 			"cannot_connect": "Failed to connect",
 			"cannot_identify": "Unable to determine a unique ID for this device. Please check your device and network configuration.",
 			"no_devices_found": "No devices found on the network.",
+			"reconfigure_successful": "Reconfiguration was successful.",
 			"single_instance_allowed": "Already configured. Only a single configuration possible."
 		},
 		"step": {
@@ -35,7 +36,7 @@
 				}
 			},
 			"zeroconf_confirm": {
-				"description": "You are setting up the Tewke device **{name}**{room_suffix}. Click Submit to continue.",
+				"description": "You are setting up the Tewke device **{name}**{room_suffix}. Click Next to continue.",
 				"title": "Tewke device found"
 			},
 			"confirm_control_types": {
@@ -61,6 +62,10 @@
 			"confirmation": {
 				"description": "Your Tewke device **{name}** is ready to be added to Home Assistant. Click Submit to complete the setup.",
 				"title": "Final setup"
+			},
+			"reconfigure_confirmation": {
+				"description": "Your changes for **{name}** are ready to be saved. Click Submit to apply them and reload the device.",
+				"title": "Confirm changes"
 			}
 		}
 	},
@@ -77,7 +82,23 @@
 					"primary_climate_entity": "Primary room climate entity"
 				},
 				"data_description": {
-					"climate_entities": "Climate entities to make available in the zone selector on this Tap. Clear this list to remove climate control from the Tap.",
+					"climate_entities": "Climate entities to make available in the zone selector on this Tap. Leave empty to disable climate control on the Tap.",
+					"primary_climate_entity": "The climate entity for the room this Tap is in (selected by default when opening the Climate Control screen)."
+				}
+			},
+			"fan_options": {
+				"description": "Set the default scene value (1\u2013100) to be applied when each fan scene is turned on without a specific value.",
+				"title": "Default scene dimming"
+			},
+			"heating_options": {
+				"description": "Optionally select one or more Home Assistant climate entities to display and control on the Tewke Tap Climate Control screen.",
+				"title": "Climate control",
+				"data": {
+					"climate_entities": "Climate entities",
+					"primary_climate_entity": "Primary room climate entity"
+				},
+				"data_description": {
+					"climate_entities": "Climate entities to make available in the zone selector on this Tap. Leave empty to disable climate control on the Tap.",
 					"primary_climate_entity": "The climate entity for the room this Tap is in (selected by default when opening the Climate Control screen)."
 				}
 			}

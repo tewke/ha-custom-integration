@@ -40,7 +40,7 @@
 				"title": "Tewke device found"
 			},
 			"confirm_control_types": {
-				"description": "Choose the Home Assistant platform type for each scene, and optionally disable scenes you do not want exposed.\n\n**Light** (default) \u2014 the scene appears as a dimmable light entity.\n**Switch** \u2014 use this if you want to remove brightness control entirely.\n**Fan** \u2014 use this if you want brightness or speed control, but do not want the scene to appear as a light entity.",
+				"description": "Choose the Home Assistant platform type for each scene, and optionally mark scenes to start disabled.\n\n**Light** (default) \u2014 the scene appears as a dimmable light entity.\n**Switch** \u2014 use this if you want to remove brightness control entirely.\n**Fan** \u2014 use this if you want brightness or speed control, but do not want the scene to appear as a light entity.",
 				"title": "Configure scene types"
 			},
 			"fan_default_speeds": {
